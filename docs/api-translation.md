@@ -166,8 +166,9 @@ removed. Semantic `output_index` values are source item or content-block
 positions, not Gemini candidates, so they never reject a streamed text or
 reasoning part.
 
-Gemini 3 `thinkingConfig.thinkingLevel` (`minimal`, `low`, `medium`, `high`;
-case-insensitive) is an effort tier: it reaches Chat as `reasoning_effort`,
+Gemini 3 `thinkingConfig.thinkingLevel` (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`,
+`XHIGH`; case-insensitive, and any other Router-Maestro effort tier such as
+`max`) is an effort tier: it reaches Chat as `reasoning_effort`,
 Responses as `reasoning.effort`, and Messages as `output_config.effort`, subject
 to the target model's advertised tiers. `THINKING_LEVEL_UNSPECIFIED` leaves the
 effort to the model. Like the Gemini API, a request cannot combine

@@ -259,6 +259,7 @@ def test_gemini_tool_loop_replays_client_history(
     )
 
 
+@pytest.mark.parametrize("level", ["HIGH", "XHIGH"])
 @pytest.mark.parametrize("stream", [False, True], ids=["response", "stream"])
 @pytest.mark.parametrize(
     "model_fixture",
@@ -272,6 +273,7 @@ def test_gemini_thinking_level_is_accepted(
     client: httpx.Client,
     model_fixture: str,
     stream: bool,
+    level: str,
 ) -> None:
     """Gemini 3 clients (Antigravity) send thinkingLevel instead of a budget."""
     model: str = request.getfixturevalue(model_fixture)
@@ -279,7 +281,7 @@ def test_gemini_thinking_level_is_accepted(
         "contents": [{"role": "user", "parts": [{"text": "What is 17 * 23? Reply briefly."}]}],
         "generationConfig": {
             "maxOutputTokens": 4096,
-            "thinkingConfig": {"thinkingLevel": "HIGH", "includeThoughts": True},
+            "thinkingConfig": {"thinkingLevel": level, "includeThoughts": True},
         },
     }
 

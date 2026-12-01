@@ -53,6 +53,7 @@ from router_maestro.protocols.models import (
     WireProtocol,
 )
 from router_maestro.protocols.runtime import OpaqueStateDecodeHook, OpaqueStateEncodeHook
+from router_maestro.utils.reasoning import VALID_EFFORTS
 
 _PROTOCOL = WireProtocol.GEMINI
 _REQUEST_FIELDS = frozenset(
@@ -123,8 +124,8 @@ _NON_SUCCESS_TRANSPORT_STATUSES = {
 _GEMINI_PLACEHOLDER_SIGNATURES = frozenset(
     {"skip_thought_signature_validator", "context_engineering_is_the_way_to_go"}
 )
-# Gemini 3 thinkingConfig.thinkingLevel values; each is also a semantic effort tier.
-_GEMINI_THINKING_LEVELS = ("minimal", "low", "medium", "high")
+# google-genai ThinkingLevel values; each is also a semantic effort tier.
+_GEMINI_THINKING_LEVELS = ("minimal", "low", "medium", "high", "xhigh")
 
 
 def _terminal_status_error(terminal: TerminalMetadata) -> tuple[int, str, str, str] | None:
@@ -1826,7 +1827,9 @@ def _decode_thinking_config(value: object) -> ReasoningConfig | None:
         normalized = level.lower()
         if normalized == "thinking_level_unspecified":
             return ReasoningConfig(enabled=True if include is True else None)
-        if normalized not in _GEMINI_THINKING_LEVELS:
+        # Accept every router effort tier so a newly added Gemini level that
+        # matches one (such as XHIGH) does not fail before provider I/O.
+        if normalized not in VALID_EFFORTS:
             decode_reject(
                 _PROTOCOL,
                 "generationConfig.thinkingConfig.thinkingLevel",
