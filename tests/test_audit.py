@@ -136,6 +136,38 @@ class TestAuditTrace:
             "provider_private": "ordinary application field"
         }
 
+    def test_chat_reasoning_continuation_state_is_redacted(self, tmp_path):
+        trace = AuditTrace("req-chat-reasoning-state", tmp_path)
+        payload = {
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": "visible answer",
+                    "reasoning_text": "public reasoning text",
+                    "reasoning_opaque": "restored-copilot-provider-state",
+                },
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "reasoning_content": "public thinking text",
+                    "thinking_id": "thinking_1",
+                    "thinking_signature": "restored-chat-thinking-signature",
+                },
+            ]
+        }
+        trace.record_upstream("POST", "https://example.invalid", {}, payload)
+        trace.flush()
+
+        upstream = tmp_path / "req-chat-reasoning-state" / "upstream.json"
+        body = json.loads(upstream.read_text())["body"]
+        serialized = json.dumps(body)
+        assert "restored-copilot-provider-state" not in serialized
+        assert "restored-chat-thinking-signature" not in serialized
+        assert body["messages"][0]["reasoning_opaque"] == "***"
+        assert body["messages"][0]["reasoning_text"] == "public reasoning text"
+        assert body["messages"][1]["thinking_signature"] == "***"
+        assert body["messages"][1]["thinking_id"] == "thinking_1"
+
     def test_no_records_no_write(self, tmp_path):
         trace = AuditTrace("req-empty", tmp_path)
         trace.flush()

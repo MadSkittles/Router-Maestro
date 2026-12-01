@@ -1096,6 +1096,79 @@ def test_stream_decoder_reassembles_split_capsule_before_invoking_hook() -> None
     assert stop_events[1].metadata["output_item_done"] is True
 
 
+@pytest.mark.asyncio
+async def test_stream_preserves_the_signed_thinking_block_like_a_response() -> None:
+    block = {"type": "thinking", "thinking": "first second", "signature": "sig-1sig-2"}
+    runtime = AnthropicMessagesRuntime(origin_provider="anthropic")
+    response = await runtime.decode_response(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-example",
+            "content": [block],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 2},
+        }
+    )
+    message = response.output[0]
+    assert isinstance(message, SemanticMessage)
+    response_reasoning = message.content[0]
+    assert isinstance(response_reasoning, ReasoningSummary)
+    assert response_reasoning.opaque_state is not None
+
+    decoder = runtime.new_stream_decoder()
+    frames: list[dict] = [
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "claude-example",
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 0},
+            },
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": ""},
+        },
+        *(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": text},
+            }
+            for text in ("first", " second")
+        ),
+        *(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": signature},
+            }
+            for signature in ("sig-1", "sig-2")
+        ),
+        {"type": "content_block_stop", "index": 0},
+    ]
+    states = [
+        event.item.opaque_state
+        for frame in frames
+        for event in decoder.decode(frame)
+        if isinstance(event.item, ReasoningSummary) and event.item.opaque_state is not None
+    ]
+
+    # The signature authenticates the complete thinking text, so the preserved
+    # block must contain the streamed text rather than the empty start block.
+    assert [state.blob for state in states] == [block]
+    assert states[0].blob == response_reasoning.opaque_state.blob
+
+
 def test_stream_error_and_unexpected_eof_have_exactly_one_terminal() -> None:
     error_decoder = AnthropicMessagesRuntime().new_stream_decoder()
     error_events = error_decoder.decode(

@@ -143,8 +143,12 @@ class AnthropicMessagesRuntime:
         origin_provider: str | None = None,
         decode_opaque_state: OpaqueStateDecodeHook | None = None,
         encode_opaque_state: OpaqueStateEncodeHook | None = None,
+        origin_binding: str | None = None,
     ) -> None:
         self.origin_provider = origin_provider
+        # Provider-bound runtimes record the binding so decoded thinking state
+        # can be sealed into a capsule for Gemini and other foreign carriers.
+        self.origin_binding = origin_binding
         self.decode_opaque_state = decode_opaque_state
         self.encode_opaque_state = encode_opaque_state
         self._stream_decoder: ContextVar[AnthropicStreamDecoder | None] = ContextVar(
@@ -184,6 +188,7 @@ class AnthropicMessagesRuntime:
         return _decode_request(
             payload,
             origin_provider=self.origin_provider,
+            origin_binding=self.origin_binding,
             decode_opaque_state=self.decode_opaque_state,
         )
 
@@ -194,6 +199,7 @@ class AnthropicMessagesRuntime:
         return _decode_response(
             payload,
             origin_provider=self.origin_provider,
+            origin_binding=self.origin_binding,
             decode_opaque_state=self.decode_opaque_state,
         )
 
@@ -204,6 +210,7 @@ class AnthropicMessagesRuntime:
         """Create isolated state for one upstream Messages stream."""
         return AnthropicStreamDecoder(
             origin_provider=self.origin_provider,
+            origin_binding=self.origin_binding,
             decode_opaque_state=self.decode_opaque_state,
             sequence_start=sequence_start,
         )
@@ -310,8 +317,10 @@ class AnthropicStreamDecoder:
         origin_provider: str | None = None,
         decode_opaque_state: OpaqueStateDecodeHook | None = None,
         sequence_start: int = 0,
+        origin_binding: str | None = None,
     ) -> None:
         self.origin_provider = origin_provider
+        self.origin_binding = origin_binding
         self.decode_opaque_state = decode_opaque_state
         self._sequence = sequence_start
         self._started = False
@@ -502,6 +511,7 @@ class AnthropicStreamDecoder:
                     model=self._required_model(),
                     item_id=item_id,
                     origin_provider=self.origin_provider,
+                    origin_binding=self.origin_binding,
                     decode_opaque_state=self.decode_opaque_state,
                 )
                 state.opaque_emitted = True
@@ -554,6 +564,10 @@ class AnthropicStreamDecoder:
                 protocol=_PROTOCOL,
                 parameter="stream.delta.thinking",
             )
+            # The block signature authenticates the complete thinking text, so
+            # the preserved raw block must accumulate it for a faithful replay.
+            prior = state.raw_block.get("thinking")
+            state.raw_block["thinking"] = (prior if isinstance(prior, str) else "") + value
             return self._events(
                 (
                     SemanticEventType.REASONING_DELTA,
@@ -625,6 +639,7 @@ class AnthropicStreamDecoder:
                 model=self._required_model(),
                 item_id=state.item_id or f"anthropic-thinking-{index}",
                 origin_provider=self.origin_provider,
+                origin_binding=self.origin_binding,
                 decode_opaque_state=self.decode_opaque_state,
             )
             specs.append(
@@ -1330,6 +1345,7 @@ def _decode_request(
     *,
     origin_provider: str | None,
     decode_opaque_state: OpaqueStateDecodeHook | None,
+    origin_binding: str | None = None,
 ) -> SemanticRequest:
     body = require_mapping(payload, protocol=_PROTOCOL, parameter="request")
     reject_unknown_keys(body, _REQUEST_FIELDS, protocol=_PROTOCOL, parameter="")
@@ -1350,6 +1366,7 @@ def _decode_request(
                 model=model,
                 message_index=index,
                 origin_provider=origin_provider,
+                origin_binding=origin_binding,
                 decode_opaque_state=decode_opaque_state,
             )
         )
@@ -1593,6 +1610,7 @@ def _decode_message(
     message_index: int,
     origin_provider: str | None,
     decode_opaque_state: OpaqueStateDecodeHook | None,
+    origin_binding: str | None = None,
 ) -> tuple[SemanticMessage, ...]:
     message = require_mapping(value, protocol=_PROTOCOL, parameter=parameter)
     reject_unknown_keys(
@@ -1657,6 +1675,7 @@ def _decode_message(
                 model=model,
                 item_id=f"anthropic-thinking-{message_index}-{block_index}",
                 origin_provider=origin_provider,
+                origin_binding=origin_binding,
                 decode_opaque_state=decode_opaque_state,
             )
             if reasoning.text or reasoning.opaque_state is not None:
@@ -1865,6 +1884,7 @@ def _decode_reasoning_block(
     item_id: str,
     origin_provider: str | None,
     decode_opaque_state: OpaqueStateDecodeHook | None,
+    origin_binding: str | None = None,
 ) -> ReasoningSummary:
     block = require_mapping(value, protocol=_PROTOCOL, parameter=parameter)
     block_type = require_string(
@@ -1901,6 +1921,7 @@ def _decode_reasoning_block(
             model=model,
             item_id=item_id,
             origin_provider=origin_provider,
+            origin_binding=origin_binding,
             decode_opaque_state=decode_opaque_state,
         )
     return ReasoningSummary(text=text, opaque_state=opaque)
@@ -1915,6 +1936,7 @@ def _decode_opaque_block(
     item_id: str,
     origin_provider: str | None,
     decode_opaque_state: OpaqueStateDecodeHook | None,
+    origin_binding: str | None = None,
 ) -> OpaqueState:
     if is_reasoning_capsule_carrier(signature):
         if decode_opaque_state is None:
@@ -1941,6 +1963,7 @@ def _decode_opaque_block(
         origin_model=model,
         item_id=item_id,
         blob=block,
+        origin_binding=origin_binding,
     )
 
 
@@ -2524,6 +2547,7 @@ def _decode_response(
     *,
     origin_provider: str | None,
     decode_opaque_state: OpaqueStateDecodeHook | None,
+    origin_binding: str | None = None,
 ) -> SemanticResponse:
     body = require_mapping(payload, protocol=_PROTOCOL, parameter="response")
     reject_unknown_keys(
@@ -2547,6 +2571,7 @@ def _decode_response(
         model=model,
         message_index=0,
         origin_provider=origin_provider,
+        origin_binding=origin_binding,
         decode_opaque_state=decode_opaque_state,
     )
     if len(messages) != 1:

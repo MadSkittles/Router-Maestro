@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import base64
+import json
 from collections.abc import AsyncIterator
 from copy import deepcopy
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import AsyncMock, patch
 
+import httpx
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -20,12 +25,14 @@ from router_maestro.providers.base import (
     ResponsesStreamChunk,
 )
 from router_maestro.providers.bindings import legacy_endpoint_binding
+from router_maestro.providers.copilot import CopilotProvider
 from router_maestro.routing.capabilities import Operation, ProviderCapabilities
 from router_maestro.routing.router import CACHE_TTL_SECONDS, Router
 from router_maestro.runtime.reasoning_capsule import (
     ReasoningCapsuleCodec,
     ReasoningCapsulePayload,
 )
+from router_maestro.server.generation_pipeline import build_generation_pipeline
 from router_maestro.server.routes.gemini import router as gemini_router
 from router_maestro.utils.cache import TTLCache
 
@@ -105,6 +112,16 @@ class _ResponsesOnlyProvider(BaseProvider):
         request: ResponsesRequest,
     ) -> AsyncIterator[ResponsesStreamChunk]:
         self.requests.append(request)
+        if len(self.requests) == 1 and self.first_reasoning_item is not None:
+            summary = "".join(part["text"] for part in self.first_reasoning_item["summary"])
+            if summary:
+                yield ResponsesStreamChunk(content="", thinking=summary)
+            yield ResponsesStreamChunk(
+                content="",
+                reasoning_item=deepcopy(self.first_reasoning_item),
+                output_item_type="reasoning",
+                output_item_done=True,
+            )
         yield ResponsesStreamChunk(content="hello")
         yield ResponsesStreamChunk(
             content="",
@@ -113,7 +130,48 @@ class _ResponsesOnlyProvider(BaseProvider):
         )
 
 
-def _router(provider: _ResponsesOnlyProvider) -> Router:
+class _LegacyChatToolProvider(BaseProvider):
+    """Legacy Chat provider whose stream sends each tool call without an index."""
+
+    name = "legacy-chat"
+
+    def __init__(self, *, call_count: int) -> None:
+        self.call_count = call_count
+
+    @property
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(operations=frozenset({Operation.CHAT, Operation.CHAT_STREAM}))
+
+    async def list_models(self) -> list[ModelInfo]:
+        return [ModelInfo(id="chat-model", name="chat-model", provider=self.name)]
+
+    def is_authenticated(self) -> bool:
+        return True
+
+    async def chat_completion(self, request: ChatRequest) -> ChatResponse:
+        raise AssertionError(f"stream transport expected: {request.model}")
+
+    async def chat_completion_stream(
+        self,
+        request: ChatRequest,
+    ) -> AsyncIterator[ChatStreamChunk]:
+        for index in range(self.call_count):
+            # Ollama-style upstreams send each complete call in its own chunk
+            # and omit the per-call ``index`` entirely.
+            yield ChatStreamChunk(
+                content="",
+                tool_calls=[
+                    {
+                        "id": f"call_{index}",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": json.dumps({"q": index})},
+                    }
+                ],
+            )
+        yield ChatStreamChunk(content="", finish_reason="tool_calls")
+
+
+def _router(provider: BaseProvider, *, model: str = "gpt-responses") -> Router:
     router = Router.__new__(Router)
     router.providers = {provider.name: provider}
     router._models_cache = {}
@@ -125,7 +183,7 @@ def _router(provider: _ResponsesOnlyProvider) -> Router:
     router._managed_generation = True
     router._priorities_cache.set(
         PrioritiesConfig(
-            priorities=["github-copilot/gpt-responses"],
+            priorities=[f"{provider.name}/{model}"],
             fallback=FallbackConfig(strategy=FallbackStrategy.NONE, maxRetries=0),
         )
     )
@@ -163,14 +221,17 @@ def _first_reasoning_turn(
     parts = body["candidates"][0]["content"]["parts"]
     thought = next(part for part in parts if part.get("thought") is True)
     signature = thought["thoughtSignature"]
-    assert signature.startswith("rmr1.")
-    return body["candidates"][0]["content"], signature
+    capsule = base64.b64decode(signature, validate=True).decode("ascii")
+    assert capsule.startswith("rmr1.")
+    return body["candidates"][0]["content"], capsule
 
 
-def _second_turn_payload(model_content: dict, signature: str) -> dict:
+def _second_turn_payload(model_content: dict, signature: str, *, legacy: bool = False) -> dict:
     replay_content = deepcopy(model_content)
     thought = next(part for part in replay_content["parts"] if part.get("thought") is True)
-    thought["thoughtSignature"] = signature
+    thought["thoughtSignature"] = (
+        signature if legacy else base64.b64encode(signature.encode("ascii")).decode("ascii")
+    )
     return {
         "contents": [
             *_payload()["contents"],
@@ -203,6 +264,50 @@ def test_gemini_generate_content_uses_path_model_and_responses_transport() -> No
     ]
 
 
+def _stream_frames(response: httpx.Response) -> list[dict]:
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+
+
+def _stream_parts(frames: list[dict]) -> list[dict]:
+    return [
+        part
+        for frame in frames
+        for candidate in frame.get("candidates", [])
+        for part in candidate.get("content", {}).get("parts", [])
+    ]
+
+
+@pytest.mark.parametrize("call_count", [1, 2])
+def test_gemini_stream_accepts_legacy_tool_calls_without_index(call_count: int) -> None:
+    provider = _LegacyChatToolProvider(call_count=call_count)
+    model_router = _router(provider, model="chat-model")
+    app = FastAPI()
+    app.state.reasoning_capsule_codec = ReasoningCapsuleCodec(_CAPSULE_KEY)
+    app.include_router(gemini_router)
+    client = TestClient(app)
+
+    with patch("router_maestro.server.routes.gemini.get_router", return_value=model_router):
+        response = client.post(
+            "/api/gemini/v1beta/models/legacy-chat/chat-model:streamGenerateContent",
+            json={
+                **_payload(),
+                "tools": [{"functionDeclarations": [{"name": "lookup"}]}],
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    frames = _stream_frames(response)
+    assert not [frame for frame in frames if "error" in frame], frames
+    assert [part["functionCall"] for part in _stream_parts(frames)] == [
+        {"id": f"call_{index}", "name": "lookup", "args": {"q": index}}
+        for index in range(call_count)
+    ]
+
+
 def test_gemini_stream_generate_content_uses_method_stream_mode() -> None:
     client, provider, model_router = _client()
 
@@ -222,7 +327,8 @@ def test_gemini_stream_generate_content_uses_method_stream_mode() -> None:
     assert provider.requests[0].stream is True
 
 
-def test_gemini_two_turn_capsule_replays_full_responses_reasoning_item() -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_gemini_two_turn_capsule_replays_full_responses_reasoning_item(legacy: bool) -> None:
     client, provider, model_router = _client(
         _ResponsesOnlyProvider(first_reasoning_item=_RAW_REASONING_ITEM)
     )
@@ -231,7 +337,7 @@ def test_gemini_two_turn_capsule_replays_full_responses_reasoning_item() -> None
     with patch("router_maestro.server.routes.gemini.get_router", return_value=model_router):
         response = client.post(
             "/api/gemini/v1beta/models/github-copilot/gpt-responses:generateContent",
-            json=_second_turn_payload(model_content, signature),
+            json=_second_turn_payload(model_content, signature, legacy=legacy),
         )
 
     assert response.status_code == 200, response.text
@@ -246,7 +352,8 @@ def test_gemini_two_turn_capsule_replays_full_responses_reasoning_item() -> None
     assert reasoning_items[0]["future_field"] == {"must": ["survive", 2]}
 
 
-def test_gemini_tampered_capsule_fails_before_provider_io() -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_gemini_tampered_capsule_fails_before_provider_io(legacy: bool) -> None:
     client, provider, model_router = _client(
         _ResponsesOnlyProvider(first_reasoning_item=_RAW_REASONING_ITEM)
     )
@@ -256,7 +363,7 @@ def test_gemini_tampered_capsule_fails_before_provider_io() -> None:
     with patch("router_maestro.server.routes.gemini.get_router", return_value=model_router):
         response = client.post(
             "/api/gemini/v1beta/models/github-copilot/gpt-responses:generateContent",
-            json=_second_turn_payload(model_content, tampered),
+            json=_second_turn_payload(model_content, tampered, legacy=legacy),
         )
 
     assert response.status_code == 400, response.text
@@ -264,7 +371,8 @@ def test_gemini_tampered_capsule_fails_before_provider_io() -> None:
     assert len(provider.requests) == 1
 
 
-def test_gemini_unknown_capsule_version_fails_before_provider_io() -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_gemini_unknown_capsule_version_fails_before_provider_io(legacy: bool) -> None:
     client, provider, model_router = _client(
         _ResponsesOnlyProvider(first_reasoning_item=_RAW_REASONING_ITEM)
     )
@@ -274,7 +382,7 @@ def test_gemini_unknown_capsule_version_fails_before_provider_io() -> None:
     with patch("router_maestro.server.routes.gemini.get_router", return_value=model_router):
         response = client.post(
             "/api/gemini/v1beta/models/github-copilot/gpt-responses:generateContent",
-            json=_second_turn_payload(model_content, unknown_version),
+            json=_second_turn_payload(model_content, unknown_version, legacy=legacy),
         )
 
     assert response.status_code == 400, response.text
@@ -282,7 +390,8 @@ def test_gemini_unknown_capsule_version_fails_before_provider_io() -> None:
     assert len(provider.requests) == 1
 
 
-def test_gemini_capsule_provenance_mismatch_fails_before_provider_io() -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_gemini_capsule_provenance_mismatch_fails_before_provider_io(legacy: bool) -> None:
     client, provider, model_router = _client(
         _ResponsesOnlyProvider(first_reasoning_item=_RAW_REASONING_ITEM)
     )
@@ -302,9 +411,272 @@ def test_gemini_capsule_provenance_mismatch_fails_before_provider_io() -> None:
     with patch("router_maestro.server.routes.gemini.get_router", return_value=model_router):
         response = client.post(
             "/api/gemini/v1beta/models/github-copilot/gpt-responses:generateContent",
-            json=_second_turn_payload(model_content, mismatched),
+            json=_second_turn_payload(model_content, mismatched, legacy=legacy),
         )
 
     assert response.status_code == 400, response.text
     assert response.json()["error"]["message"] == "Invalid reasoning capsule"
     assert len(provider.requests) == 1
+
+
+def test_gemini_stream_capsule_is_base64_and_replays_full_reasoning_item() -> None:
+    client, provider, model_router = _client(
+        _ResponsesOnlyProvider(first_reasoning_item=_RAW_REASONING_ITEM)
+    )
+    with patch("router_maestro.server.routes.gemini.get_router", return_value=model_router):
+        response = client.post(
+            "/api/gemini/v1beta/models/github-copilot/gpt-responses:streamGenerateContent",
+            json=_payload(),
+        )
+
+    assert response.status_code == 200, response.text
+    frames = [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    parts = [
+        part
+        for frame in frames
+        for candidate in frame.get("candidates", [])
+        for part in candidate.get("content", {}).get("parts", [])
+    ]
+    signed_part = next(part for part in parts if part.get("thoughtSignature"))
+    capsule = base64.b64decode(signed_part["thoughtSignature"], validate=True).decode("ascii")
+    assert capsule.startswith("rmr1.")
+    # Gemini clients aggregate thought deltas with the final signature-only part.
+    signed_part["text"] = "".join(part["text"] for part in parts if part.get("thought"))
+    model_content = {
+        "role": "model",
+        "parts": [signed_part, *(part for part in parts if not part.get("thought"))],
+    }
+
+    with patch("router_maestro.server.routes.gemini.get_router", return_value=model_router):
+        replay = client.post(
+            "/api/gemini/v1beta/models/github-copilot/gpt-responses:generateContent",
+            json=_second_turn_payload(model_content, capsule),
+        )
+
+    assert replay.status_code == 200, replay.text
+    assert len(provider.requests) == 2
+    assert [
+        item
+        for item in provider.requests[1].input
+        if isinstance(item, dict) and item.get("type") == "reasoning"
+    ] == [_RAW_REASONING_ITEM]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("tool_call_count", [0, 1, 2])
+async def test_gemini_copilot_chat_signature_and_tool_results_replay(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, legacy: bool, tool_call_count: int
+) -> None:
+    model = "gemini-4-neon"
+    public_model = f"github-copilot/{model}"
+    requests: list[dict] = []
+    tool_calls = [
+        {
+            "id": f"call_lookup_{index}",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": json.dumps({"q": index})},
+        }
+        for index in range(tool_call_count)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/chat/completions"
+        body = json.loads(request.content)
+        assert body["model"] == model
+        requests.append(body)
+        first_turn = len(requests) == 1
+        message: dict[str, Any] = (
+            {
+                "role": "assistant",
+                "content": "hello from copilot",
+                "reasoning_text": "private plan",
+                "reasoning_opaque": "opaque-copilot-state",
+                **({"tool_calls": tool_calls} if tool_calls else {}),
+            }
+            if first_turn
+            else {"role": "assistant", "content": "complete"}
+        )
+        response = {
+            "id": f"chatcmpl_{len(requests)}",
+            "model": model,
+            "object": "chat.completion",
+            "created": 1_723_456_789,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": "tool_calls" if first_turn and tool_calls else "stop",
+                }
+            ],
+        }
+        if not body["stream"]:
+            return httpx.Response(200, json=response)
+        delta = deepcopy(message)
+        if first_turn and tool_calls:
+            delta["tool_calls"] = [
+                {"index": index, **call} for index, call in enumerate(tool_calls)
+            ]
+        frames = [
+            {
+                **response,
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            },
+            {
+                **response,
+                "object": "chat.completion.chunk",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": response["choices"][0]["finish_reason"],
+                    }
+                ],
+            },
+        ]
+        return httpx.Response(
+            200,
+            text="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    provider = CopilotProvider()
+    provider._cached_token = "test-token"
+    monkeypatch.setattr(provider, "ensure_token", AsyncMock())
+    monkeypatch.setattr(provider, "is_authenticated", lambda: True)
+    monkeypatch.setattr(
+        provider,
+        "list_models",
+        AsyncMock(
+            return_value=[
+                ModelInfo(
+                    id=model,
+                    name=model,
+                    provider=provider.name,
+                    supported_endpoints=("/chat/completions",),
+                )
+            ]
+        ),
+    )
+    provider._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    model_router = _router(provider, model=model)
+    codec = ReasoningCapsuleCodec(_CAPSULE_KEY)
+    tools = {"tools": [{"functionDeclarations": [{"name": "lookup"}]}]} if tool_calls else {}
+    pipeline = build_generation_pipeline(
+        model_router,
+        codec,
+        WireProtocol.GEMINI,
+        {**_payload(), **tools},
+        path="/api/gemini/v1beta/models/test:generateContent",
+        model=public_model,
+        stream=stream,
+    )
+
+    try:
+        if stream:
+            opened = await pipeline.dispatcher.dispatch_stream(model_router, pipeline.envelope)
+            frames = [
+                frame
+                async for frame in pipeline.responses.encode_stream(
+                    opened, pipeline.envelope.runtime
+                )
+            ]
+            parts = [
+                part
+                for frame in frames
+                for candidate in frame.get("candidates", [])
+                for part in candidate.get("content", {}).get("parts", [])
+            ]
+            thought = next(part for part in parts if part.get("thoughtSignature"))
+            thought["text"] = "".join(part["text"] for part in parts if part.get("thought"))
+            model_content = {
+                "role": "model",
+                "parts": [thought, *(part for part in parts if not part.get("thought"))],
+            }
+        else:
+            result = await pipeline.dispatcher.dispatch(model_router, pipeline.envelope)
+            response = await pipeline.responses.encode_result(result, pipeline.envelope.runtime)
+            model_content = response["candidates"][0]["content"]
+            thought = next(part for part in model_content["parts"] if part.get("thought"))
+
+        capsule = base64.b64decode(thought["thoughtSignature"], validate=True).decode("ascii")
+        assert capsule.startswith("rmr1.")
+        replay_payload = _second_turn_payload(model_content, capsule, legacy=legacy)
+        if tool_calls:
+            assert [
+                part["functionCall"] for part in model_content["parts"] if "functionCall" in part
+            ] == [
+                {"id": call["id"], "name": "lookup", "args": {"q": index}}
+                for index, call in enumerate(tool_calls)
+            ]
+            replay_payload["contents"][-1] = {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": call["id"],
+                            "name": "lookup",
+                            "response": {"value": index},
+                        }
+                    }
+                    for index, call in reversed(list(enumerate(tool_calls)))
+                ],
+            }
+        replay = build_generation_pipeline(
+            model_router,
+            codec,
+            WireProtocol.GEMINI,
+            {**replay_payload, **tools},
+            path="/api/gemini/v1beta/models/test:generateContent",
+            model=public_model,
+            stream=stream,
+        )
+        if stream:
+            opened = await replay.dispatcher.dispatch_stream(model_router, replay.envelope)
+            frames = [
+                frame
+                async for frame in replay.responses.encode_stream(opened, replay.envelope.runtime)
+            ]
+            final_parts = [
+                part
+                for frame in frames
+                for candidate in frame.get("candidates", [])
+                for part in candidate.get("content", {}).get("parts", [])
+            ]
+        else:
+            result = await replay.dispatcher.dispatch(model_router, replay.envelope)
+            response = await replay.responses.encode_result(result, replay.envelope.runtime)
+            final_parts = response["candidates"][0]["content"]["parts"]
+    finally:
+        await provider.close()
+
+    # A stream finishes on a chunk with one empty text part so chat helpers keep the turn.
+    assert [part for part in final_parts if part != {"text": ""}] == [{"text": "complete"}]
+    assert len(requests) == 2
+    assert all(request["stream"] is stream for request in requests)
+    assistant = next(
+        message for message in requests[1]["messages"] if message["role"] == "assistant"
+    )
+    assert assistant["content"] == "hello from copilot"
+    assert assistant["reasoning_text"] == "private plan"
+    assert assistant["reasoning_opaque"] == "opaque-copilot-state"
+    if tool_calls:
+        assert [
+            (call["id"], call["function"]["name"], json.loads(call["function"]["arguments"]))
+            for call in assistant["tool_calls"]
+        ] == [(call["id"], "lookup", {"q": index}) for index, call in enumerate(tool_calls)]
+        tool_messages = [
+            message for message in requests[1]["messages"] if message["role"] == "tool"
+        ]
+        assert [message["tool_call_id"] for message in tool_messages] == [
+            call["id"] for call in reversed(tool_calls)
+        ]
+        assert [json.loads(message["content"]) for message in tool_messages] == [
+            {"value": index} for index in reversed(range(tool_call_count))
+        ]

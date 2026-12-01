@@ -4,6 +4,59 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **Gemini thought signatures use the JSON bytes format.** Router-Maestro
+  reasoning capsules in `thoughtSignature` are now standard Base64-encoded,
+  allowing strict Gemini SDKs such as Antigravity CLI to read streaming and
+  non-streaming responses. New and legacy unencoded capsules retain the same
+  authentication and provider/model/transport affinity checks on replay; native
+  Gemini signatures and other API formats remain unchanged. Streaming Gemini
+  function calls also retain their opaque signatures while buffering arguments.
+- **Gemini tool-call IDs survive Chat round trips.** Gemini `functionCall.id`
+  now maps only to the tool invocation ID, rather than also being treated as a
+  Responses output-item ID that Chat cannot represent. Streaming conversion
+  also keeps parallel Chat calls in separate per-call argument buffers, so
+  explicit IDs and out-of-order results remain correctly associated on replay.
+  Upstreams that omit or reuse the Chat `index` for each call (such as Ollama
+  or legacy provider plugins) start a new buffer per call ID instead of failing
+  the stream.
+- **gemini-cli tool loops keep their reasoning state.** gemini-cli drops thought
+  parts from history and adds `skip_thought_signature_validator` to the first
+  unsigned function call. That documented placeholder (and
+  `context_engineering_is_the_way_to_go`) now carries no state, so it no longer
+  makes Copilot Chat ineligible or fails tool-call encoding. Router-Maestro also
+  repeats a reasoning capsule on the first following `functionCall`, and restores
+  it from there as that step's reasoning, so Copilot Chat `reasoning_opaque`,
+  Responses reasoning items, and Anthropic signed thinking survive clients that
+  drop thought parts.
+- **google-genai chat sessions keep streamed Gemini turns.** Streams no longer
+  emit a candidate-less usage chunk or an empty-parts finishing chunk, which
+  made `client.chats`/`ai.chats` silently drop each streamed turn from history.
+  Usage now rides on the finishing chunk. Replayed per-chunk model contents are
+  rejoined into one turn, including streamed thought text with its signature,
+  so Responses reasoning items replay unchanged.
+- **Gemini streams and tool loops work on Responses and Messages transports.**
+  Answer text after a reasoning item no longer fails as a non-zero candidate,
+  `functionResponse` turns no longer carry a redundant message name that
+  Responses and Messages cannot represent, and Anthropic thinking blocks from a
+  Messages binding can be sealed for Gemini clients with their complete streamed
+  thinking text.
+- **Capsule detection is limited to real carriers.** Request inspection reads
+  only part-level `thoughtSignature` values, so capsules copied into tool
+  arguments or results no longer pin routing, and re-encoded Base64 capsules
+  without padding or with line breaks are still recognized. Audit traces now
+  redact Chat `reasoning_opaque` and `thinking_signature` values.
+
+### Upgrade notes
+
+- Gemini reasoning capsules are now emitted as Base64 and may also appear on
+  function calls. v0.9.13 and earlier cannot read these carriers, so upgrade
+  every replica behind a load balancer together. After a rollback, Gemini
+  conversations started on this version must be restarted.
+
 ## v0.9.13 (2026-11-11)
 
 ### Fixed
