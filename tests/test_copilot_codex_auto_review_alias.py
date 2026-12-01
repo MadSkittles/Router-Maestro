@@ -158,3 +158,10 @@ async def test_generation_resolver_rewrites_model_to_target() -> None:
     resolution = await plan_generation_route(router, ALIAS)
 
     assert resolution.primary.model == ModelRef("github-copilot", TARGET)
+
+
+def test_copilot_provider_declares_antigravity_safety_rater_alias() -> None:
+    # Antigravity rates each pending tool call with this model; GHC lacks it.
+    rater = "gemini-3.1-flash-lite-preview"
+    assert CopilotProvider().model_aliases()[rater] == "gemini-4-neon"
+    assert COPILOT_MODEL_ALIASES[rater] == "gemini-4-neon"

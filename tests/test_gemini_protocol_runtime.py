@@ -1038,6 +1038,59 @@ async def test_text_part_signature_duplicate_and_placeholder_carry_one_state() -
 
 
 @pytest.mark.asyncio
+async def test_function_responses_in_a_model_content_are_tool_results() -> None:
+    # Antigravity sends tool results as a role "model" content, which Gemini accepts.
+    payload = _request(
+        {"role": "user", "parts": [{"text": "hello"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"text": "plan", "thought": True},
+                {"functionCall": {"id": "call_1", "name": "run_command", "args": {}}},
+                {"functionCall": {"id": "call_2", "name": "read_file", "args": {}}},
+            ],
+        },
+        {
+            "role": "model",
+            "parts": [
+                {
+                    "functionResponse": {
+                        "id": "call_1",
+                        "name": "run_command",
+                        "response": {"output": "notes.txt"},
+                    }
+                },
+                {
+                    "functionResponse": {
+                        "id": "call_2",
+                        "name": "read_file",
+                        "response": {"output": "42"},
+                    }
+                },
+            ],
+        },
+    )
+
+    semantic = await _runtime().decode_request(payload)
+
+    assert [
+        (item.role, tuple(type(part).__name__ for part in item.content))
+        for item in semantic.input
+        if isinstance(item, SemanticMessage)
+    ] == [
+        (MessageRole.USER, ("TextContent",)),
+        (MessageRole.ASSISTANT, ("ReasoningSummary", "ToolCall", "ToolCall")),
+        (MessageRole.TOOL, ("ToolResult",)),
+        (MessageRole.TOOL, ("ToolResult",)),
+    ]
+    chat = await OpenAIChatRuntime().encode_request(semantic)
+    assert [message.get("tool_call_id") for message in chat["messages"][2:]] == [
+        "call_1",
+        "call_2",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_user_text_signature_is_still_rejected() -> None:
     payload = _request(
         {"role": "user", "parts": [{"text": "hello", "thoughtSignature": "native-signature"}]}

@@ -4,6 +4,31 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **Gemini `functionResponse` parts are accepted in `model` contents.**
+  Antigravity replays tool results inside `role: "model"` contents, which
+  failed with `functionResponse requires user role`. A `functionResponse` is
+  now a tool result whatever content role carries it.
+- **Antigravity's tool-call safety rater reaches a Copilot model.** Antigravity
+  rates each pending tool call with `gemini-3.1-flash-lite-preview`, which
+  GitHub Copilot does not serve. The Copilot provider now maps that model ID to
+  `gemini-4-neon`, like the existing `codex-auto-review` alias.
+- **Copilot Chat service warnings no longer fail cross-protocol streams.**
+  While a model is degraded, Copilot adds `copilot_warning_messages` (for
+  example `model_degraded_github`) to the first Chat chunk. Gemini, Responses,
+  and Messages clients routed to Copilot Chat got `502 Upstream openai_chat
+  stream cannot be decoded`. The field is now stripped like other
+  Copilot-private metadata, and each warning is logged.
+- **Copilot Responses cache-write TTL usage no longer fails cross-protocol
+  streams.** Copilot now adds `input_tokens_details.cache_write_tokens_details`
+  (per-TTL cache-write counts) to Responses usage. Gemini, Chat, and Messages
+  clients routed to a Responses model got `Internal server error` at the end of
+  the stream. The breakdown is now stripped with the private
+  `cache_write_tokens` count.
+
 ## v0.9.17 (2026-12-01)
 
 ### Fixed
