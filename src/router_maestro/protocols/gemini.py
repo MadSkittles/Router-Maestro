@@ -140,6 +140,7 @@ class _PendingToolCall:
     kind: str = "function"
     seed_arguments: Mapping[str, Any] | None = None
     argument_parts: list[str] = field(default_factory=list)
+    opaque_state: OpaqueState | None = None
 
 
 class GeminiRuntime:
@@ -316,15 +317,26 @@ def _has_field(value: object, field: str) -> bool:
     return False
 
 
+def _unwrap_reasoning_capsule(signature: str) -> str:
+    """Unwrap only RM's Base64 carriers, preserving native signatures and legacy input."""
+    if is_reasoning_capsule_carrier(signature):
+        return signature
+    try:
+        decoded = base64.b64decode(signature, validate=True).decode("utf-8")
+    except ValueError:
+        return signature
+    return decoded if is_reasoning_capsule_carrier(decoded) else signature
+
+
 def _thought_signatures(value: object) -> tuple[str, ...]:
-    """Collect Gemini thought signatures without interpreting their contents."""
+    """Collect Gemini signatures and recognize RM carriers without decrypting them."""
     signatures: list[str] = []
 
     def visit(candidate: object) -> None:
         if isinstance(candidate, Mapping):
             signature = candidate.get("thoughtSignature")
             if isinstance(signature, str):
-                signatures.append(signature)
+                signatures.append(_unwrap_reasoning_capsule(signature))
             for nested in candidate.values():
                 visit(nested)
         elif isinstance(candidate, list | tuple):
@@ -808,6 +820,8 @@ class GeminiStreamEncoder:
         pending.name = item.name or pending.name
         pending.kind = item.kind
         pending.seed_arguments = item.arguments
+        if item.opaque_state is not None:
+            pending.opaque_state = item.opaque_state
 
     def _capture_tool_delta(self, event: SemanticEvent) -> None:
         index = self._tool_index(event)
@@ -876,6 +890,7 @@ class GeminiStreamEncoder:
                         call_id=pending.call_id or "",
                         name=pending.name,
                         arguments=arguments,
+                        opaque_state=pending.opaque_state,
                     ),
                     parameter=f"event.tool_calls[{tool_index}]",
                     model=self._required_model(),
@@ -923,9 +938,14 @@ class GeminiStreamEncoder:
 
     @staticmethod
     def _tool_index(event: SemanticEvent) -> int:
-        index = event.output_index if event.output_index is not None else 0
+        index = event.output_index
+        parameter = "event.output_index"
+        if index is None:
+            # Chat carries parallel call indices in metadata, unlike Responses/Messages.
+            index = event.metadata.get("tool_index", 0)
+            parameter = "event.metadata.tool_index"
         if not isinstance(index, int) or isinstance(index, bool) or index < 0:
-            reject(_PROTOCOL, "event.output_index", "tool output index must be non-negative")
+            reject(_PROTOCOL, parameter, "tool output index must be non-negative")
         return index
 
     def _required_model(self) -> str:
@@ -1173,6 +1193,7 @@ def _opaque_state(
 ) -> OpaqueState | None:
     if signature is None:
         return None
+    signature = _unwrap_reasoning_capsule(signature)
     if is_reasoning_capsule_carrier(signature):
         if decode_opaque_state is None:
             decode_reject(
@@ -1218,9 +1239,9 @@ def _decode_function_call(
     explicit_id = optional_string(call.get("id"), protocol=_PROTOCOL, parameter=f"{parameter}.id")
     arguments = call.get("args", {})
     arguments = require_mapping(arguments, protocol=_PROTOCOL, parameter=f"{parameter}.args")
+    # Gemini IDs correlate calls/results; they are not Responses output-item IDs.
     return ToolCall(
         call_id=explicit_id or generated_id,
-        item_id=explicit_id,
         name=require_string(
             call.get("name"),
             protocol=_PROTOCOL,
@@ -2005,7 +2026,8 @@ def _encode_opaque_blob(
         reject(_PROTOCOL, parameter, "opaque state could not be sealed")
     if not isinstance(capsule, str) or not capsule.startswith("rmr1."):
         reject(_PROTOCOL, parameter, "capsule encoder returned invalid state")
-    return capsule
+    # Gemini declares thoughtSignature as bytes; its JSON form must be standard Base64.
+    return base64.b64encode(capsule.encode("utf-8")).decode("ascii")
 
 
 def _encode_tools(tools: tuple[ToolDefinition, ...]) -> dict[str, Any]:

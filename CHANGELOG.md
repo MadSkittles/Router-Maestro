@@ -4,6 +4,23 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **Gemini thought signatures use the JSON bytes format.** Router-Maestro
+  reasoning capsules in `thoughtSignature` are now standard Base64-encoded,
+  allowing strict Gemini SDKs such as Antigravity CLI to read streaming and
+  non-streaming responses. New and legacy unencoded capsules retain the same
+  authentication and provider/model/transport affinity checks on replay; native
+  Gemini signatures and other API formats remain unchanged. Streaming Gemini
+  function calls also retain their opaque signatures while buffering arguments.
+- **Gemini tool-call IDs survive Chat round trips.** Gemini `functionCall.id`
+  now maps only to the tool invocation ID, rather than also being treated as a
+  Responses output-item ID that Chat cannot represent. Streaming conversion
+  also keeps parallel Chat calls in separate per-call argument buffers, so
+  explicit IDs and out-of-order results remain correctly associated on replay.
+
 ## v0.9.13 (2026-11-11)
 
 ### Fixed

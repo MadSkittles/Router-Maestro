@@ -100,8 +100,12 @@ request-hook, codec-option, endpoint, and lifecycle contracts.
 
 Responses reasoning state that must cross an Anthropic or Gemini boundary is
 sealed as `rmr1.<key-id>.<payload>` with AES-256-GCM. Anthropic
-`thinking.signature`/`redacted_thinking.data` and Gemini `thoughtSignature`
-carry the capsule; returning through a compatible Responses binding restores
+`thinking.signature`/`redacted_thinking.data` carry the capsule directly. Gemini
+`thoughtSignature` carries standard Base64-encoded capsule bytes, as required
+by Gemini's JSON bytes format; request inspection and decoding unwrap that
+encoding before capsule validation. Legacy unencoded `rmr1...` Gemini carriers
+remain accepted for existing conversations. Native Gemini signatures pass
+through unchanged. Returning through a compatible Responses binding restores
 the original reasoning item. Standard Chat has no reliable opaque continuation
 slot, so such a request is not eligible for generic Chat fallback. Copilot Chat
 is the narrow exception: its provider-private `reasoning_opaque` field is
@@ -113,6 +117,17 @@ affinity. Unknown keys, tampering, version errors, or provenance mismatch fail
 closed before provider I/O. Keys, capsule plaintext, and restored provider state
 must not be logged. Deployment and rotation requirements are documented in
 `docs/deployment.md`.
+
+### Gemini tool-call identifiers
+
+Gemini `functionCall.id` and `functionResponse.id` identify the same tool
+invocation. The Gemini runtime maps these values only to semantic `call_id`,
+not the separate Responses output-item `id`. This preserves Chat
+`tool_calls[].id`/`tool_call_id` on replay, including parallel calls to the same
+function whose results arrive in a different order. Missing Gemini IDs retain
+the existing generated-ID and unambiguous-name matching behavior. Streaming
+Chat calls use their per-call `tool_index` when no semantic `output_index` is
+present, so parallel argument fragments remain in separate buffers.
 
 ---
 
