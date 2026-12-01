@@ -1183,11 +1183,25 @@ def _decode_content(
                 )
             else:
                 if signature is not None:
-                    decode_reject(
-                        _PROTOCOL,
-                        f"{path}.thoughtSignature",
-                        "signature requires a thought or functionCall part",
+                    if role is not MessageRole.ASSISTANT:
+                        decode_reject(
+                            _PROTOCOL,
+                            f"{path}.thoughtSignature",
+                            "signature requires a model part",
+                        )
+                    # Gemini 3 signs a turn without function calls on its last
+                    # part, and clients that drop thought parts may move a
+                    # signature onto text. It is the reasoning state of that step.
+                    state = _opaque_state(
+                        signature,
+                        item_id=item_id,
+                        model=model,
+                        origin_provider=origin_provider,
+                        decode_opaque_state=decode_opaque_state,
+                        parameter=path,
                     )
+                    if state is not None:
+                        pending.append(ReasoningSummary("", opaque_state=state))
                 pending.append(TextContent(text))
         elif payload_field == "functionCall":
             if role is not MessageRole.ASSISTANT:

@@ -116,7 +116,9 @@ first following unsigned `functionCall`, where Gemini itself places the state
 of a function-calling step; clients such as gemini-cli drop thought parts from
 history but keep call signatures. On replay, a capsule on a `functionCall` is
 restored as that step's reasoning state, and a repeated capsule collapses into
-one. Returning through a compatible Responses binding restores the original
+one. A signature on a model text part (where Gemini 3 signs a turn without
+function calls, and where some clients move a dropped thought part's
+signature) is read the same way. Returning through a compatible Responses binding restores the original
 reasoning item; when the client replayed only the carrier without the summary
 text, the authenticated raw item is replayed as-is, while echoed summary text
 must still match it. Anthropic Messages bindings record their binding

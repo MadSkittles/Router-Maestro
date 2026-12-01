@@ -336,6 +336,129 @@ _TURNS = {
 }
 
 
+def _chat_text_turn(stream: bool) -> Any:
+    message = {
+        "role": "assistant",
+        "content": "Hello there.",
+        "reasoning_text": "private plan",
+        "reasoning_opaque": "opaque-chat-state",
+    }
+    base = {"id": "chatcmpl_1", "created": 1, "model": _MODEL}
+    if not stream:
+        return {
+            **base,
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+        }
+    deltas = [
+        {"role": "assistant", "reasoning_text": "private plan"},
+        {"content": "Hello there.", "reasoning_opaque": "opaque-chat-state"},
+    ]
+    return [
+        {
+            **base,
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+        }
+        for delta in deltas
+    ] + [
+        {
+            **base,
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }
+    ]
+
+
+def _responses_text_turn(stream: bool) -> Any:
+    message = {
+        "type": "message",
+        "id": "msg_1",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Hello there.", "annotations": []}],
+    }
+    if not stream:
+        return _responses_envelope(output=[_RESPONSES_REASONING, message])
+    return [
+        {
+            "type": "response.created",
+            "response": _responses_envelope(status="in_progress", usage=None),
+        },
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"type": "reasoning", "id": "rs_1", "summary": []},
+        },
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "item_id": "rs_1",
+            "output_index": 0,
+            "summary_index": 0,
+            "delta": "private summary",
+        },
+        {"type": "response.output_item.done", "output_index": 0, "item": _RESPONSES_REASONING},
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg_1",
+            "output_index": 1,
+            "content_index": 0,
+            "delta": "Hello there.",
+        },
+        {"type": "response.output_item.done", "output_index": 1, "item": message},
+        {
+            "type": "response.completed",
+            "response": _responses_envelope(output=[_RESPONSES_REASONING, message]),
+        },
+    ]
+
+
+def _anthropic_text_turn(stream: bool) -> Any:
+    text_block = {"type": "text", "text": "Hello there."}
+    if not stream:
+        return _anthropic_message([_ANTHROPIC_THINKING, text_block], "end_turn")
+    started = _anthropic_message([], "end_turn") | {"stop_reason": None}
+    return [
+        {"type": "message_start", "message": started},
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": ""},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "private plan"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": "anthropic-signature"},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "text_delta", "text": "Hello there."},
+        },
+        {"type": "content_block_stop", "index": 1},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 4},
+        },
+        {"type": "message_stop"},
+    ]
+
+
+_TEXT_TURNS = {
+    WireProtocol.OPENAI_CHAT: (_chat_text_turn, _chat_final_turn),
+    WireProtocol.OPENAI_RESPONSES: (_responses_text_turn, _responses_final_turn),
+    WireProtocol.ANTHROPIC_MESSAGES: (_anthropic_text_turn, _anthropic_final_turn),
+}
+
+
 class _ScriptedDialect(ProviderDialect):
     @property
     def id(self) -> str:
@@ -370,7 +493,7 @@ class _ScriptedExecutor:
 
     def _turn(self, attempt: PreparedAttempt, *, stream: bool) -> Any:
         self.provider.requests.append(dict(attempt.payload))
-        first, final = _TURNS[self.provider.protocol]
+        first, final = self.provider.turns
         return (first if len(self.provider.requests) == 1 else final)(stream)
 
     async def execute(self, attempt: PreparedAttempt) -> Mapping[str, Any]:
@@ -391,6 +514,7 @@ class _ScriptedProvider(BaseProvider):
 
     def __init__(self, protocol: WireProtocol) -> None:
         self.protocol = protocol
+        self.turns = _TURNS[protocol]
         self.requests: list[dict[str, Any]] = []
         self.binding = EndpointBinding(
             id=f"scripted-{protocol.value}",
@@ -535,6 +659,26 @@ def _first_payload() -> dict[str, Any]:
     }
 
 
+def _relocated_signature_history(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop thought parts, keeping their signature on the turn's first unsigned part.
+
+    This mirrors the Antigravity history that put a signature on ``parts[0]``.
+    """
+    parts: list[dict[str, Any]] = []
+    dropped: str | None = None
+    for content in _genai_chat_history(frames):
+        for part in content["parts"]:
+            if part.get("thought"):
+                dropped = dropped or part.get("thoughtSignature")
+            elif not _is_empty_text(part):
+                parts.append(deepcopy(part))
+    if dropped is not None:
+        unsigned = next((part for part in parts if "thoughtSignature" not in part), None)
+        if unsigned is not None:
+            unsigned["thoughtSignature"] = dropped
+    return [{"role": "model", "parts": parts}]
+
+
 def _replay_payload(history: list[dict[str, Any]], call_id: str) -> dict[str, Any]:
     return {
         "contents": [
@@ -622,7 +766,7 @@ _TARGETS = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [True, False], ids=["stream", "response"])
-@pytest.mark.parametrize("client", ["gemini-cli", "genai-chat"])
+@pytest.mark.parametrize("client", ["gemini-cli", "genai-chat", "relocated-signature"])
 @pytest.mark.parametrize("target", _TARGETS)
 async def test_gemini_client_history_replays_reasoning_and_tool_loop(
     target: WireProtocol,
@@ -637,7 +781,11 @@ async def test_gemini_client_history_replays_reasoning_and_tool_loop(
     frames = await _generate(router, codec, first_payload, stream=stream)
     if stream:
         _assert_every_frame_is_chat_history_valid(frames)
-    history = _gemini_cli_history(frames) if client == "gemini-cli" else _genai_chat_history(frames)
+    history = {
+        "gemini-cli": _gemini_cli_history,
+        "genai-chat": _genai_chat_history,
+        "relocated-signature": _relocated_signature_history,
+    }[client](frames)
     replay = await _generate(
         router,
         codec,
@@ -649,10 +797,10 @@ async def test_gemini_client_history_replays_reasoning_and_tool_loop(
     assert len(provider.requests) == 2
     second = provider.requests[1]
     if target is WireProtocol.OPENAI_CHAT:
-        # gemini-cli never replays thought text; the opaque state survives on the call.
+        # Only genai chats replay thought text; the opaque state survives either way.
         _assert_chat_replay(
             second,
-            reasoning_text="" if client == "gemini-cli" else "private plan",
+            reasoning_text="private plan" if client == "genai-chat" else "",
         )
     elif target is WireProtocol.OPENAI_RESPONSES:
         _assert_responses_replay(second)
@@ -707,3 +855,65 @@ async def test_gemini_thinking_level_reaches_every_transport(
         assert upstream["reasoning"]["effort"] == effort
     else:
         assert upstream["output_config"]["effort"] == effort
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "response"])
+@pytest.mark.parametrize("client", ["relocated-signature", "genai-chat"])
+@pytest.mark.parametrize("target", _TARGETS)
+async def test_text_turn_signature_replays_reasoning(
+    target: WireProtocol,
+    client: str,
+    stream: bool,
+) -> None:
+    provider = _ScriptedProvider(target)
+    provider.turns = _TEXT_TURNS[target]
+    router = _router(provider)
+    codec = ReasoningCapsuleCodec(_CAPSULE_KEY)
+    first_payload = {
+        "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+        "generationConfig": _GENERATION,
+    }
+
+    frames = await _generate(router, codec, first_payload, stream=stream)
+    history = (
+        _relocated_signature_history(frames)
+        if client == "relocated-signature"
+        else _genai_chat_history(frames)
+    )
+    if client == "relocated-signature":
+        # Without thought parts, the turn's signature now rides on its answer text.
+        assert [set(part) for part in history[0]["parts"]] == [{"text", "thoughtSignature"}]
+    replay = await _generate(
+        router,
+        codec,
+        {
+            "contents": [
+                {"role": "user", "parts": [{"text": "hello"}]},
+                *history,
+                {"role": "user", "parts": [{"text": "continue"}]},
+            ],
+            "generationConfig": _GENERATION,
+        },
+        stream=stream,
+    )
+
+    assert _final_text(replay) == "complete"
+    second = provider.requests[1]
+    if target is WireProtocol.OPENAI_CHAT:
+        assistant = second["messages"][1]
+        assert assistant["content"] == "Hello there."
+        assert assistant["reasoning_opaque"] == "opaque-chat-state"
+    elif target is WireProtocol.OPENAI_RESPONSES:
+        assert [item.get("type") for item in second["input"]] == [
+            "message",
+            "reasoning",
+            "message",
+            "message",
+        ]
+        assert second["input"][1] == _RESPONSES_REASONING
+    else:
+        assert second["messages"][1]["content"] == [
+            _ANTHROPIC_THINKING,
+            {"type": "text", "text": "Hello there."},
+        ]

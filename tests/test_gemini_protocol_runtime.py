@@ -986,6 +986,70 @@ async def test_function_call_capsule_restores_reasoning_when_thoughts_were_dropp
 
 
 @pytest.mark.asyncio
+async def test_text_part_signature_restores_reasoning_state() -> None:
+    state = _foreign_state()
+    capsule = _base64_signature("rmr1.key.payload")
+    # Gemini 3 puts a turn's signature on its last part when there is no
+    # functionCall, and clients that drop thought parts may move it onto text.
+    payload = _request(
+        {"role": "user", "parts": [{"text": "hello"}]},
+        {"role": "model", "parts": [{"text": "answer", "thoughtSignature": capsule}]},
+        {"role": "user", "parts": [{"text": "again"}]},
+    )
+    runtime = _runtime(decode_opaque_state=_capsule_decoder({"rmr1.key.payload": state}))
+
+    assert runtime.inspect_request(payload).reasoning_capsules == ("rmr1.key.payload",)
+    semantic = await runtime.decode_request(payload)
+
+    assert semantic.input[1] == SemanticMessage(
+        role=MessageRole.ASSISTANT,
+        content=(ReasoningSummary("", opaque_state=state), TextContent("answer")),
+    )
+
+
+@pytest.mark.asyncio
+async def test_text_part_signature_duplicate_and_placeholder_carry_one_state() -> None:
+    state = _foreign_state()
+    capsule = _base64_signature("rmr1.key.payload")
+    payload = _request(
+        {"role": "user", "parts": [{"text": "hello"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"text": "plan", "thought": True, "thoughtSignature": capsule},
+                {"text": "answer", "thought": False, "thoughtSignature": capsule},
+                {"text": "more", "thoughtSignature": "skip_thought_signature_validator"},
+            ],
+        },
+    )
+
+    semantic = await _runtime(
+        decode_opaque_state=_capsule_decoder({"rmr1.key.payload": state})
+    ).decode_request(payload)
+
+    assert semantic.input[1] == SemanticMessage(
+        role=MessageRole.ASSISTANT,
+        content=(
+            ReasoningSummary("plan", opaque_state=state),
+            TextContent("answer"),
+            TextContent("more"),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_user_text_signature_is_still_rejected() -> None:
+    payload = _request(
+        {"role": "user", "parts": [{"text": "hello", "thoughtSignature": "native-signature"}]}
+    )
+
+    with pytest.raises(ProtocolDecodeError) as raised:
+        await _runtime().decode_request(payload)
+
+    assert raised.value.path == "contents[0].parts[0].thoughtSignature"
+
+
+@pytest.mark.asyncio
 async def test_lone_empty_model_text_part_is_preserved() -> None:
     payload = _request(
         {"role": "user", "parts": [{"text": "hello"}]},
