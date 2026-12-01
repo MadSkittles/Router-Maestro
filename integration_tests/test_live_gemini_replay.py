@@ -94,6 +94,7 @@ _CLIENTS = [
     pytest.param("gemini-cli", False, id="gemini-cli-response"),
     pytest.param("gemini-cli", True, id="gemini-cli-stream"),
     pytest.param("genai-chat", True, id="genai-chat-stream"),
+    pytest.param("relocated-signature", True, id="relocated-signature-stream"),
 ]
 
 
@@ -172,6 +173,29 @@ def _gemini_cli_history(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"role": "model", "parts": parts}]
 
 
+def _relocated_signature_history(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop thought parts, keeping their signature on the first unsigned part (Antigravity)."""
+    parts = [
+        deepcopy(part)
+        for content in contents
+        for part in content.get("parts", [])
+        if not part.get("thought") and not _is_empty_text(part)
+    ]
+    dropped = next(
+        (
+            part["thoughtSignature"]
+            for content in contents
+            for part in content.get("parts", [])
+            if part.get("thought") and part.get("thoughtSignature")
+        ),
+        None,
+    )
+    unsigned = next((part for part in parts if "thoughtSignature" not in part), None)
+    if dropped is not None and unsigned is not None:
+        unsigned["thoughtSignature"] = dropped
+    return [{"role": "model", "parts": parts}]
+
+
 def _function_calls(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         part["functionCall"]
@@ -213,7 +237,11 @@ def test_gemini_tool_loop_replays_client_history(
     if not calls:
         pytest.skip(f"{bare_model(model)} answered without calling get_weather")
 
-    history = _gemini_cli_history(contents) if client_style == "gemini-cli" else contents
+    history = {
+        "gemini-cli": _gemini_cli_history,
+        "genai-chat": lambda contents: contents,
+        "relocated-signature": _relocated_signature_history,
+    }[client_style](contents)
     if _has_capsule(contents):
         # gemini-cli keeps only call signatures, so the capsule must ride on a call.
         assert _has_capsule(history), f"capsule lost from {client_style} history: {contents}"
@@ -298,3 +326,49 @@ def test_gemini_thinking_level_is_accepted(
         if not part.get("thought")
     )
     assert "391" in text, frames
+
+
+@pytest.mark.parametrize(
+    "model_fixture",
+    [
+        pytest.param("gemini_replay_chat_model", id="copilot-chat-gemini"),
+        pytest.param("responses_only_tool_model", id="copilot-responses-gpt"),
+    ],
+)
+def test_gemini_text_turn_replays_relocated_signature(
+    request: pytest.FixtureRequest,
+    client: httpx.Client,
+    model_fixture: str,
+) -> None:
+    """A text-only turn whose signature a client moved onto the answer text."""
+    model: str = request.getfixturevalue(model_fixture)
+    prompt = "Think it through, then answer briefly: what is 17 * 23?"
+    first = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": _THINKING,
+    }
+    status, frames, body = _post(client, model, first, stream=True)
+    assert status == 200, f"{bare_model(model)}: {status}: {body[:2000]}"
+    history = _relocated_signature_history(_model_contents(frames))
+    replay = {
+        "contents": [
+            {"role": "user", "parts": [{"text": prompt}]},
+            *history,
+            {"role": "user", "parts": [{"text": "Now add 9 to that. Reply briefly."}]},
+        ],
+        "generationConfig": _THINKING,
+    }
+
+    status, final_frames, body = _post(client, model, replay, stream=True)
+
+    context = f"{bare_model(model)} capsule={_has_capsule(history)}"
+    assert status == 200, f"{context}: turn two failed with {status}: {body[:2000]}"
+    _assert_chat_history_valid(final_frames)
+    text = "".join(
+        part.get("text", "")
+        for frame in final_frames
+        for candidate in frame.get("candidates", [])
+        for part in (candidate.get("content") or {}).get("parts", [])
+        if not part.get("thought")
+    )
+    assert "400" in text, f"{context}: {final_frames}"

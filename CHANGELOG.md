@@ -4,6 +4,16 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **Gemini text parts may carry a thought signature.** Gemini 3 signs a turn
+  without function calls on its last part, and Antigravity can move a dropped
+  thought part's signature onto answer text. Such model text parts failed with
+  `signature requires a thought or functionCall part`; their signature is now
+  restored as that turn's reasoning state, like a `functionCall` carrier.
+
 ## v0.9.16 (2026-12-01)
 
 ### Fixed
