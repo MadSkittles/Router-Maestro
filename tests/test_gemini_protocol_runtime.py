@@ -454,6 +454,8 @@ async def test_validated_tool_mode_is_rejected_at_exact_path() -> None:
         ({"thinkingLevel": "high"}, ReasoningConfig(effort="high")),
         ({"thinkingLevel": "LOW"}, ReasoningConfig(effort="low")),
         ({"thinkingLevel": "minimal"}, ReasoningConfig(effort="minimal")),
+        # google-genai ThinkingLevel also defines XHIGH.
+        ({"thinkingLevel": "XHIGH"}, ReasoningConfig(effort="xhigh")),
         (
             {"thinkingLevel": "medium", "includeThoughts": True},
             ReasoningConfig(enabled=True, effort="medium"),
@@ -479,6 +481,23 @@ async def test_thinking_level_maps_to_reasoning_effort(
     assert responses["reasoning"]["effort"] == expected.effort
     gemini = await runtime.encode_request(semantic)
     assert gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"] == expected.effort
+
+
+@pytest.mark.asyncio
+async def test_router_effort_beyond_gemini_levels_is_accepted_but_not_reencoded() -> None:
+    payload = _request(generationConfig={"thinkingConfig": {"thinkingLevel": "MAX"}})
+    runtime = _runtime()
+
+    semantic = await runtime.decode_request(payload)
+
+    # Every Router-Maestro effort tier is accepted, so a future Gemini level that
+    # matches one does not fail; Gemini itself has no MAX level to encode.
+    assert semantic.reasoning == ReasoningConfig(effort="max")
+    assert (await OpenAIResponsesRuntime().encode_request(semantic))["reasoning"] == {
+        "effort": "max"
+    }
+    with pytest.raises(ProtocolRepresentabilityError, match="thinking level"):
+        await runtime.encode_request(semantic)
 
 
 @pytest.mark.asyncio

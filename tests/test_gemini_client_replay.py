@@ -680,11 +680,13 @@ async def test_gemini_cli_sentinel_signature_does_not_block_chat_replay(stream: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["HIGH", "XHIGH"])
 @pytest.mark.parametrize("stream", [True, False], ids=["stream", "response"])
 @pytest.mark.parametrize("target", _TARGETS)
 async def test_gemini_thinking_level_reaches_every_transport(
     target: WireProtocol,
     stream: bool,
+    level: str,
 ) -> None:
     provider = _ScriptedProvider(target)
     router = _router(provider)
@@ -692,15 +694,16 @@ async def test_gemini_thinking_level_reaches_every_transport(
     # Antigravity and other Gemini 3 clients send a level instead of a budget.
     payload["generationConfig"] = {
         **_GENERATION,
-        "thinkingConfig": {"thinkingLevel": "HIGH", "includeThoughts": True},
+        "thinkingConfig": {"thinkingLevel": level, "includeThoughts": True},
     }
 
     await _generate(router, ReasoningCapsuleCodec(_CAPSULE_KEY), payload, stream=stream)
 
     upstream = provider.requests[0]
+    effort = level.lower()
     if target is WireProtocol.OPENAI_CHAT:
-        assert upstream["reasoning_effort"] == "high"
+        assert upstream["reasoning_effort"] == effort
     elif target is WireProtocol.OPENAI_RESPONSES:
-        assert upstream["reasoning"]["effort"] == "high"
+        assert upstream["reasoning"]["effort"] == effort
     else:
-        assert upstream["output_config"]["effort"] == "high"
+        assert upstream["output_config"]["effort"] == effort

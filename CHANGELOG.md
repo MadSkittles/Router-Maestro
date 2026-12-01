@@ -4,6 +4,15 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **Gemini `thinkingLevel: XHIGH` is accepted.** google-genai defines an
+  `XHIGH` thinking level that Antigravity sends, which v0.9.15 rejected as
+  `unsupported level`. Every Router-Maestro effort tier is now accepted as a
+  level, so the request reaches the model's matching `xhigh` effort.
+
 ## v0.9.15 (2026-12-01)
 
 ### Fixed
