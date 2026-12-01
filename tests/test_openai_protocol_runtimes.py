@@ -1339,6 +1339,48 @@ async def test_responses_opaque_replay_requires_exact_provenance(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_text", "replayed"),
+    [("plan", True), ("", True), ("edited plan", False)],
+)
+async def test_responses_raw_reasoning_replay_checks_only_echoed_summary_text(
+    client_text: str,
+    replayed: bool,
+) -> None:
+    raw_item = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [{"type": "summary_text", "text": "plan"}],
+        "encrypted_content": "opaque",
+    }
+    state = OpaqueState(
+        origin_protocol=WireProtocol.OPENAI_RESPONSES,
+        origin_provider="github-copilot",
+        origin_model="gpt-example",
+        origin_binding="copilot-responses",
+        item_id="rs_1",
+        blob=cast(FrozenJsonValue, raw_item),
+    )
+    request = SemanticRequest(
+        model="gpt-example",
+        input=(ReasoningSummary(client_text, opaque_state=state),),
+    )
+    runtime = OpenAIResponsesRuntime(
+        provider_name="github-copilot",
+        binding_id="copilot-responses",
+    )
+
+    if not replayed:
+        # A client must not alter the summary that accompanies authenticated state.
+        with pytest.raises(ProtocolRepresentabilityError, match="differs from the preserved"):
+            await runtime.encode_request(request)
+        return
+    # Carriers such as a Gemini functionCall signature restore the state without
+    # echoing the summary; the authenticated raw item is then replayed as-is.
+    assert (await runtime.encode_request(request))["input"] == [raw_item]
+
+
+@pytest.mark.asyncio
 async def test_malformed_responses_arguments_report_exact_path() -> None:
     runtime = OpenAIResponsesRuntime()
 

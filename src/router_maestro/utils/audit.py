@@ -56,6 +56,9 @@ _OPAQUE_REASONING_FIELD_KEYS = frozenset(
         "encryptedcontent",
         "opaquestate",
         "thoughtsignature",
+        # Chat carriers for provider state restored from a reasoning capsule.
+        "reasoningopaque",
+        "thinkingsignature",
     }
 )
 _SAFE_REASONING_ITEM_FIELDS = frozenset(

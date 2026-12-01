@@ -8,7 +8,14 @@ from typing import Any, cast
 
 import pytest
 
-from router_maestro.protocols import FrozenJsonValue, OpaqueState, WireProtocol
+from router_maestro.protocols import (
+    AnthropicMessagesRuntime,
+    FrozenJsonValue,
+    OpaqueState,
+    ReasoningSummary,
+    SemanticMessage,
+    WireProtocol,
+)
 from router_maestro.protocols.openai_responses import OpenAIResponsesRuntime
 from router_maestro.providers.bindings import (
     COPILOT_OPENAI_RESPONSES_BINDING,
@@ -160,6 +167,121 @@ def test_responses_target_runtime_is_frozen_to_provider_and_binding() -> None:
     assert runtime.binding_id == COPILOT_OPENAI_RESPONSES_BINDING
     assert runtime.allow_per_event_response_ids is True
     assert runtime.defer_intermediate_item_ids is True
+
+
+_ANTHROPIC_BINDING = "anthropic-messages"
+_SIGNED_THINKING = {"type": "thinking", "thinking": "plan", "signature": "anthropic-signature"}
+
+
+def _anthropic_factory() -> ProtocolRuntimeFactory:
+    return ProtocolRuntimeFactory(
+        ReasoningCapsuleCodec(bytes([23]) * 32),
+        {("anthropic", _ANTHROPIC_BINDING): WireProtocol.ANTHROPIC_MESSAGES},
+    )
+
+
+def _anthropic_target(factory: ProtocolRuntimeFactory) -> AnthropicMessagesRuntime:
+    runtime = factory._build(  # narrow construction contract; TransportPlan is tested elsewhere
+        WireProtocol.ANTHROPIC_MESSAGES,
+        model=None,
+        stream=False,
+        provider="anthropic",
+        binding=_ANTHROPIC_BINDING,
+    )
+    assert isinstance(runtime, AnthropicMessagesRuntime)
+    return runtime
+
+
+def _assert_anthropic_state_seals_for_foreign_carrier(
+    factory: ProtocolRuntimeFactory,
+    state: OpaqueState | None,
+) -> None:
+    assert state is not None
+    assert state.origin_provider == "anthropic"
+    assert state.origin_binding == _ANTHROPIC_BINDING
+    capsule = factory.encode_opaque_state(
+        state,
+        protocol=WireProtocol.GEMINI,
+        model=state.origin_model,
+        item_id=state.item_id,
+    )
+    restored = factory.decode_opaque_state(
+        capsule,
+        protocol=WireProtocol.GEMINI,
+        model="ignored-public-model",
+        item_id="ignored-carrier-id",
+    )
+    assert restored == state
+
+
+@pytest.mark.asyncio
+async def test_anthropic_target_response_state_has_binding_provenance() -> None:
+    factory = _anthropic_factory()
+
+    response = await _anthropic_target(factory).decode_response(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-test",
+            "content": [_SIGNED_THINKING, {"type": "text", "text": "done"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 2},
+        }
+    )
+
+    message = response.output[0]
+    assert isinstance(message, SemanticMessage)
+    reasoning = message.content[0]
+    assert isinstance(reasoning, ReasoningSummary)
+    _assert_anthropic_state_seals_for_foreign_carrier(factory, reasoning.opaque_state)
+
+
+def test_anthropic_target_stream_state_has_binding_provenance() -> None:
+    factory = _anthropic_factory()
+    decoder = _anthropic_target(factory).new_stream_decoder()
+    frames: list[dict[str, Any]] = [
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "claude-test",
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 0},
+            },
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": ""},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "plan"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": "anthropic-signature"},
+        },
+        {"type": "content_block_stop", "index": 0},
+    ]
+
+    events = [event for frame in frames for event in decoder.decode(frame)]
+
+    states = [
+        event.item.opaque_state
+        for event in events
+        if isinstance(event.item, ReasoningSummary) and event.item.opaque_state is not None
+    ]
+    assert len(states) == 1
+    _assert_anthropic_state_seals_for_foreign_carrier(factory, states[0])
 
 
 def test_responses_id_quirk_is_not_enabled_for_other_provider_bindings() -> None:

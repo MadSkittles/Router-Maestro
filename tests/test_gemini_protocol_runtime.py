@@ -229,12 +229,46 @@ async def test_function_call_id_maps_only_to_call_result_correlation(
     chat = await OpenAIChatRuntime().encode_request(semantic)
     assert chat["messages"][0]["tool_calls"][0]["id"] == expected_id
     assert chat["messages"][1]["tool_call_id"] == expected_id
-    responses = await OpenAIResponsesRuntime().encode_request(
-        SemanticRequest(model=semantic.model, input=semantic.input[:1])
-    )
+    # The functionResponse name is implied by the matched call, so the complete
+    # tool loop must remain representable on transports without message names.
+    responses = await OpenAIResponsesRuntime().encode_request(semantic)
     function_call = next(item for item in responses["input"] if item["type"] == "function_call")
     assert function_call["call_id"] == expected_id
     assert "id" not in function_call
+    function_output = next(
+        item for item in responses["input"] if item["type"] == "function_call_output"
+    )
+    assert function_output["call_id"] == expected_id
+    assert json.loads(function_output["output"]) == {"value": 2}
+    anthropic = await AnthropicMessagesRuntime().encode_request(
+        SemanticRequest(model=semantic.model, input=semantic.input, max_output_tokens=64)
+    )
+    assert anthropic["messages"][0]["content"][0]["id"] == expected_id
+    tool_result = anthropic["messages"][1]["content"][0]
+    assert tool_result["type"] == "tool_result"
+    assert tool_result["tool_use_id"] == expected_id
+
+
+@pytest.mark.asyncio
+async def test_unmatched_function_response_keeps_its_name_for_gemini_replay() -> None:
+    payload = _request(
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "call_1", "name": "lookup", "response": {"value": 2}}}
+            ],
+        }
+    )
+    runtime = _runtime()
+
+    semantic = await runtime.decode_request(payload)
+
+    result_message = semantic.input[0]
+    assert isinstance(result_message, SemanticMessage)
+    assert result_message.role is MessageRole.TOOL
+    # Without a matching call in this request, the name is not derivable.
+    assert result_message.name == "lookup"
+    assert (await runtime.encode_request(semantic))["contents"] == payload["contents"]
 
 
 @pytest.mark.asyncio
@@ -639,9 +673,344 @@ async def test_foreign_reasoning_uses_base64_capsule_and_replays(
     replay = await runtime.decode_request(encoded)
     replay_message = replay.input[0]
     assert isinstance(replay_message, SemanticMessage)
-    replay_part = replay_message.content[0]
-    assert isinstance(replay_part, ToolCall | ReasoningSummary)
-    assert replay_part.opaque_state == state
+    # A capsule on a functionCall is the reasoning state of that step, so it is
+    # restored as reasoning that foreign targets can carry, not as tool state.
+    assert replay_message.content == (
+        (ReasoningSummary("", opaque_state=state), ToolCall("call_1", "lookup", {"q": 1}))
+        if tool_call
+        else (ReasoningSummary("trace", opaque_state=state),)
+    )
+
+
+def test_manifest_ignores_signature_shaped_tool_payload_values() -> None:
+    nested_capsule = _base64_signature("rmr1.other-model.payload")
+    payload = _request(
+        {"role": "user", "parts": [{"text": "inspect this transcript"}]},
+        {
+            "role": "model",
+            "parts": [
+                {
+                    "functionCall": {
+                        "id": "call_1",
+                        "name": "replay",
+                        "args": {"thoughtSignature": nested_capsule},
+                    }
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "functionResponse": {
+                        "id": "call_1",
+                        "name": "replay",
+                        "response": {
+                            "candidates": [
+                                {
+                                    "content": {
+                                        "parts": [
+                                            {
+                                                "text": "copied",
+                                                "thought": True,
+                                                "thoughtSignature": nested_capsule,
+                                            }
+                                        ]
+                                    }
+                                }
+                            ],
+                            "native": {"thoughtSignature": "native-signature"},
+                        },
+                    }
+                }
+            ],
+        },
+    )
+
+    manifest = _runtime().inspect_request(payload)
+
+    # Only part-level signatures are decoded; tool payloads are opaque user data.
+    assert manifest.reasoning_capsules == ()
+    assert manifest.opaque_continuation is False
+
+
+def _reencoded_signatures(capsule: str) -> list[str]:
+    padded = _base64_signature(capsule)
+    unpadded = padded.rstrip("=")
+    assert unpadded != padded, "fixture must need Base64 padding"
+    wrapped = "\n".join(padded[offset : offset + 8] for offset in range(0, len(padded), 8))
+    return [unpadded, wrapped, f" {padded}\r\n"]
+
+
+@pytest.mark.parametrize("signature", _reencoded_signatures("rmr1.key.payload"))
+def test_manifest_recognizes_reencoded_base64_capsules(signature: str) -> None:
+    payload = _request(
+        {
+            "role": "model",
+            "parts": [{"text": "trace", "thought": True, "thoughtSignature": signature}],
+        }
+    )
+
+    manifest = _runtime().inspect_request(payload)
+
+    assert manifest.reasoning_capsules == ("rmr1.key.payload",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signature", _reencoded_signatures("rmr1.key.payload"))
+async def test_decode_unwraps_reencoded_base64_capsules(signature: str) -> None:
+    state = OpaqueState(
+        origin_protocol=WireProtocol.OPENAI_RESPONSES,
+        origin_provider="github-copilot",
+        origin_model=_MODEL,
+        item_id="rs_1",
+        blob="encrypted",
+        origin_binding="copilot-responses",
+    )
+    decoded: list[str] = []
+
+    def decode_capsule(value: str, **_kwargs) -> OpaqueState:
+        decoded.append(value)
+        return state
+
+    semantic = await _runtime(decode_opaque_state=decode_capsule).decode_request(
+        _request(
+            {
+                "role": "model",
+                "parts": [{"text": "trace", "thought": True, "thoughtSignature": signature}],
+            }
+        )
+    )
+
+    message = semantic.input[0]
+    assert isinstance(message, SemanticMessage)
+    assert message.content == (ReasoningSummary("trace", opaque_state=state),)
+    assert decoded == ["rmr1.key.payload"]
+
+
+def _foreign_state(item_id: str = "rs_1") -> OpaqueState:
+    return OpaqueState(
+        origin_protocol=WireProtocol.OPENAI_CHAT,
+        origin_provider="github-copilot",
+        origin_model=_MODEL,
+        item_id=item_id,
+        blob="opaque-chat-state",
+        origin_binding="copilot-openai-chat",
+    )
+
+
+def _capsule_decoder(states: Mapping[str, OpaqueState]) -> OpaqueStateDecodeHook:
+    def decode_capsule(value: str, **_kwargs) -> OpaqueState:
+        return states[value]
+
+    return decode_capsule
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "placeholder", ["skip_thought_signature_validator", "context_engineering_is_the_way_to_go"]
+)
+async def test_placeholder_signatures_carry_no_opaque_state(placeholder: str) -> None:
+    payload = _request(
+        {"role": "user", "parts": [{"text": "hello"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"text": "ack", "thought": True, "thoughtSignature": placeholder},
+                {
+                    "functionCall": {"id": "call_1", "name": "lookup", "args": {}},
+                    "thoughtSignature": placeholder,
+                },
+            ],
+        },
+    )
+    runtime = _runtime()
+
+    manifest = runtime.inspect_request(payload)
+    semantic = await runtime.decode_request(payload)
+
+    # Google documents these values as validator bypasses, not provider state.
+    assert manifest.reasoning_capsules == ()
+    assert manifest.opaque_continuation is False
+    assert semantic.input[1] == SemanticMessage(
+        role=MessageRole.ASSISTANT,
+        content=(ReasoningSummary("ack"), ToolCall("call_1", "lookup", {})),
+    )
+    chat = await OpenAIChatRuntime().encode_request(semantic)
+    assert chat["messages"][1]["tool_calls"][0]["id"] == "call_1"
+
+
+@pytest.mark.asyncio
+async def test_streamed_model_turn_replays_as_one_message_with_one_reasoning_state() -> None:
+    state = _foreign_state()
+    capsule = _base64_signature("rmr1.key.payload")
+    # google-genai chat sessions replay one model content per streamed chunk.
+    payload = _request(
+        {"role": "user", "parts": [{"text": "hello"}]},
+        {"role": "model", "parts": [{"text": "first ", "thought": True}]},
+        {"role": "model", "parts": [{"text": "second", "thought": True}]},
+        {"role": "model", "parts": [{"text": "", "thought": True, "thoughtSignature": capsule}]},
+        {"role": "model", "parts": [{"text": "Let me check."}]},
+        {
+            "role": "model",
+            "parts": [
+                {
+                    "functionCall": {"id": "call_1", "name": "lookup", "args": {"q": 1}},
+                    "thoughtSignature": capsule,
+                },
+                {"functionCall": {"id": "call_2", "name": "lookup", "args": {"q": 2}}},
+            ],
+        },
+        {"role": "model", "parts": [{"text": ""}]},
+    )
+
+    semantic = await _runtime(
+        decode_opaque_state=_capsule_decoder({"rmr1.key.payload": state})
+    ).decode_request(payload)
+
+    assert semantic.input[1:] == (
+        SemanticMessage(
+            role=MessageRole.ASSISTANT,
+            content=(
+                ReasoningSummary("first second", opaque_state=state),
+                TextContent("Let me check."),
+                ToolCall("call_1", "lookup", {"q": 1}),
+                ToolCall("call_2", "lookup", {"q": 2}),
+            ),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_function_call_capsule_restores_reasoning_when_thoughts_were_dropped() -> None:
+    state = _foreign_state()
+    payload = _request(
+        {"role": "user", "parts": [{"text": "hello"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"text": "Let me check."},
+                {
+                    "functionCall": {"id": "call_1", "name": "lookup", "args": {}},
+                    "thoughtSignature": _base64_signature("rmr1.key.payload"),
+                },
+            ],
+        },
+    )
+
+    semantic = await _runtime(
+        decode_opaque_state=_capsule_decoder({"rmr1.key.payload": state})
+    ).decode_request(payload)
+
+    assert semantic.input[1] == SemanticMessage(
+        role=MessageRole.ASSISTANT,
+        content=(
+            TextContent("Let me check."),
+            ReasoningSummary("", opaque_state=state),
+            ToolCall("call_1", "lookup", {}),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_lone_empty_model_text_part_is_preserved() -> None:
+    payload = _request(
+        {"role": "user", "parts": [{"text": "hello"}]},
+        {"role": "model", "parts": [{"text": ""}]},
+        {"role": "user", "parts": [{"text": "again"}]},
+    )
+
+    semantic = await _runtime().decode_request(payload)
+
+    # Only redundant empty text is removed; an otherwise empty turn keeps its shape.
+    assert semantic.input[1] == SemanticMessage(
+        role=MessageRole.ASSISTANT, content=(TextContent(""),)
+    )
+
+
+@pytest.mark.asyncio
+async def test_response_repeats_foreign_reasoning_signature_on_first_function_call() -> None:
+    state = _foreign_state()
+    response = SemanticResponse(
+        model=_MODEL,
+        output=(
+            SemanticMessage(
+                role=MessageRole.ASSISTANT,
+                content=(
+                    ReasoningSummary("plan", opaque_state=state),
+                    TextContent("Let me check."),
+                    ToolCall("call_1", "lookup", {"q": 1}),
+                    ToolCall("call_2", "lookup", {"q": 2}),
+                ),
+            ),
+        ),
+        terminal=TerminalMetadata(finish_reason="tool_calls", response_status="completed"),
+    )
+    states: dict[str, OpaqueState] = {}
+
+    encoded = await _runtime(encode_opaque_state=_sealing_hook(states)).encode_response(response)
+
+    signature = _base64_signature("rmr1.test.rs_1")
+    # gemini-cli drops thought parts, so the first call repeats the same carrier.
+    assert encoded["candidates"][0]["content"]["parts"] == [
+        {"text": "plan", "thought": True, "thoughtSignature": signature},
+        {"text": "Let me check."},
+        {
+            "functionCall": {"id": "call_1", "name": "lookup", "args": {"q": 1}},
+            "thoughtSignature": signature,
+        },
+        {"functionCall": {"id": "call_2", "name": "lookup", "args": {"q": 2}}},
+    ]
+    assert states == {"rmr1.test.rs_1": state}
+
+
+def test_stream_repeats_foreign_reasoning_signature_on_first_function_call() -> None:
+    state = _foreign_state()
+    states: dict[str, OpaqueState] = {}
+    encoder = _runtime(encode_opaque_state=_sealing_hook(states)).new_stream_encoder()
+    events = [
+        SemanticEvent(type=SemanticEventType.RESPONSE_STARTED, metadata={"model": _MODEL}),
+        SemanticEvent(type=SemanticEventType.REASONING_DELTA, delta="plan"),
+        SemanticEvent(
+            type=SemanticEventType.OUTPUT_ITEM,
+            item_id="rs_1",
+            item=ReasoningSummary("", opaque_state=state),
+        ),
+        SemanticEvent(type=SemanticEventType.TEXT_DELTA, delta="Let me check."),
+        *(
+            SemanticEvent(
+                type=SemanticEventType.TOOL_ARGUMENTS_DELTA,
+                item_id=f"call_{index}",
+                delta=json.dumps({"q": index}),
+                metadata={"tool_index": index, "call_id": f"call_{index}", "name": "lookup"},
+            )
+            for index in (1, 2)
+        ),
+        SemanticEvent(
+            type=SemanticEventType.TERMINAL,
+            terminal=TerminalMetadata(finish_reason="tool_calls", response_status="completed"),
+        ),
+    ]
+
+    parts = [
+        part
+        for event in events
+        for frame in encoder.encode(event)
+        for part in frame["candidates"][0]["content"]["parts"]
+    ]
+
+    signature = _base64_signature("rmr1.test.rs_1")
+    assert parts == [
+        {"text": "plan", "thought": True},
+        {"text": "", "thought": True, "thoughtSignature": signature},
+        {"text": "Let me check."},
+        {
+            "functionCall": {"id": "call_1", "name": "lookup", "args": {"q": 1}},
+            "thoughtSignature": signature,
+        },
+        {"functionCall": {"id": "call_2", "name": "lookup", "args": {"q": 2}}},
+    ]
+    assert list(states) == ["rmr1.test.rs_1"]
 
 
 @pytest.mark.asyncio
@@ -955,6 +1324,121 @@ def test_stream_encoder_preserves_function_call_thought_signature(foreign: bool)
     }
 
 
+_RESPONSES_REASONING_ITEM = {
+    "type": "reasoning",
+    "id": "rs_1",
+    "summary": [{"type": "summary_text", "text": "private summary"}],
+    "encrypted_content": "opaque-responses-state",
+}
+
+
+def _responses_reasoning_then_text_frames() -> list[dict]:
+    """Raw Responses frames: reasoning at output_index 0, answer text at 1."""
+    response = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "model": _MODEL,
+        "status": "in_progress",
+        "output": [],
+        "usage": None,
+        "error": None,
+        "incomplete_details": None,
+    }
+    message = {
+        "type": "message",
+        "id": "msg_1",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+    }
+    return [
+        {"type": "response.created", "response": response},
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"type": "reasoning", "id": "rs_1", "summary": []},
+        },
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "item_id": "rs_1",
+            "output_index": 0,
+            "summary_index": 0,
+            "delta": "private summary",
+        },
+        {"type": "response.output_item.done", "output_index": 0, "item": _RESPONSES_REASONING_ITEM},
+        {
+            "type": "response.output_item.added",
+            "output_index": 1,
+            "item": {**message, "status": "in_progress", "content": []},
+        },
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg_1",
+            "output_index": 1,
+            "content_index": 0,
+            "delta": "hello",
+        },
+        {"type": "response.output_item.done", "output_index": 1, "item": message},
+        {
+            "type": "response.completed",
+            "response": {
+                **response,
+                "status": "completed",
+                "output": [_RESPONSES_REASONING_ITEM, message],
+                "usage": {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5},
+            },
+        },
+    ]
+
+
+def _sealing_hook(states: dict[str, OpaqueState]) -> OpaqueStateEncodeHook:
+    def encode_capsule(
+        state: OpaqueState,
+        *,
+        protocol: WireProtocol,
+        model: str,
+        item_id: str,
+    ) -> str:
+        del protocol, model
+        capsule = f"rmr1.test.{item_id}"
+        states[capsule] = state
+        return capsule
+
+    return encode_capsule
+
+
+def test_stream_encoder_accepts_responses_output_indices_after_reasoning() -> None:
+    decoder = OpenAIResponsesRuntime(
+        provider_name="github-copilot",
+        binding_id="copilot-openai-responses",
+    ).new_stream_decoder()
+    states: dict[str, OpaqueState] = {}
+    encoder = _runtime(encode_opaque_state=_sealing_hook(states)).new_stream_encoder()
+
+    frames = [
+        frame
+        for upstream in _responses_reasoning_then_text_frames()
+        for event in decoder.decode(upstream)
+        for frame in encoder.encode(event)
+    ]
+
+    assert not [frame for frame in frames if "error" in frame], frames
+    parts = [
+        part
+        for frame in frames
+        for candidate in frame.get("candidates", [])
+        for part in candidate.get("content", {}).get("parts", [])
+    ]
+    assert {"text": "private summary", "thought": True} in parts
+    assert {"text": "hello"} in parts
+    signatures = [part["thoughtSignature"] for part in parts if "thoughtSignature" in part]
+    assert [base64.b64decode(signature).decode("ascii") for signature in signatures] == [
+        "rmr1.test.rs_1"
+    ]
+    assert frames[-1]["candidates"][0]["finishReason"] == "STOP"
+
+
 def test_stream_encoder_ignores_empty_output_lifecycle_events() -> None:
     encoder = _runtime().new_stream_encoder()
 
@@ -1056,13 +1540,17 @@ def test_stream_encoder_buffers_tool_deltas_until_gemini_can_emit_json_object() 
             == ()
         )
 
-    call_frame, usage_frame = encoder.encode(
-        SemanticEvent(
-            type=SemanticEventType.USAGE,
-            usage=Usage(input_tokens=3, output_tokens=4, total_tokens=7),
+    # Usage is held for the terminal chunk instead of producing a candidate-less chunk.
+    assert (
+        encoder.encode(
+            SemanticEvent(
+                type=SemanticEventType.USAGE,
+                usage=Usage(input_tokens=3, output_tokens=4, total_tokens=7),
+            )
         )
+        == ()
     )
-    terminal_frame = encoder.encode(
+    frames = encoder.encode(
         SemanticEvent(
             type=SemanticEventType.TERMINAL,
             terminal=TerminalMetadata(
@@ -1070,32 +1558,82 @@ def test_stream_encoder_buffers_tool_deltas_until_gemini_can_emit_json_object() 
                 response_status="completed",
             ),
         )
-    )[0]
+    )
 
-    assert call_frame == {
-        "modelVersion": _MODEL,
-        "candidates": [
-            {
-                "content": {
-                    "role": "model",
-                    "parts": [
-                        {
-                            "functionCall": {
-                                "id": "call_1",
-                                "name": "lookup",
-                                "args": {"city": "Shanghai"},
+    assert frames == (
+        {
+            "modelVersion": _MODEL,
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "functionCall": {
+                                    "id": "call_1",
+                                    "name": "lookup",
+                                    "args": {"city": "Shanghai"},
+                                }
                             }
-                        }
-                    ],
-                },
-                "index": 0,
-            }
-        ],
-    }
-    assert usage_frame["modelVersion"] == _MODEL
-    assert usage_frame["usageMetadata"]["totalTokenCount"] == 7
-    assert terminal_frame["modelVersion"] == _MODEL
-    assert terminal_frame["candidates"][0]["finishReason"] == "STOP"
+                        ],
+                    },
+                    "finishReason": "STOP",
+                    "index": 0,
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 3,
+                "candidatesTokenCount": 4,
+                "totalTokenCount": 7,
+            },
+        },
+    )
+
+
+def test_stream_encoder_terminal_chunk_is_a_valid_chat_history_candidate() -> None:
+    encoder = _runtime().new_stream_encoder()
+    encoder.encode(
+        SemanticEvent(type=SemanticEventType.RESPONSE_STARTED, metadata={"model": _MODEL})
+    )
+    text_frames = encoder.encode(SemanticEvent(type=SemanticEventType.TEXT_DELTA, delta="hi"))
+    assert (
+        encoder.encode(
+            SemanticEvent(
+                type=SemanticEventType.USAGE,
+                usage=Usage(input_tokens=1, output_tokens=2, total_tokens=3),
+            )
+        )
+        == ()
+    )
+    terminal_frames = encoder.encode(
+        SemanticEvent(
+            type=SemanticEventType.TERMINAL,
+            terminal=TerminalMetadata(finish_reason="stop", response_status="completed"),
+        )
+    )
+
+    # google-genai chats keep a streamed turn only if every chunk has a
+    # candidate whose content has at least one non-empty part object.
+    for frame in (*text_frames, *terminal_frames):
+        parts = frame["candidates"][0]["content"]["parts"]
+        assert parts and all(parts)
+    assert terminal_frames == (
+        {
+            "modelVersion": _MODEL,
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": [{"text": ""}]},
+                    "finishReason": "STOP",
+                    "index": 0,
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 1,
+                "candidatesTokenCount": 2,
+                "totalTokenCount": 3,
+            },
+        },
+    )
 
 
 @pytest.mark.parametrize("index_source", ["output_index", "tool_index", "both"])
@@ -1122,7 +1660,7 @@ def test_stream_encoder_keeps_interleaved_parallel_calls_separate(index_source: 
             == ()
         )
 
-    call_frame, terminal_frame = encoder.encode(
+    (call_frame,) = encoder.encode(
         SemanticEvent(
             type=SemanticEventType.TERMINAL,
             terminal=TerminalMetadata(finish_reason="tool_calls", response_status="completed"),
@@ -1133,7 +1671,138 @@ def test_stream_encoder_keeps_interleaved_parallel_calls_separate(index_source: 
         {"functionCall": {"id": f"call_{index}", "name": "lookup", "args": {"q": index}}}
         for index in (1, 3)
     ]
-    assert terminal_frame["candidates"][0]["finishReason"] == "STOP"
+    assert call_frame["candidates"][0]["finishReason"] == "STOP"
+
+
+def test_stream_encoder_treats_missing_legacy_tool_index_as_first_call() -> None:
+    encoder = _runtime().new_stream_encoder()
+    encoder.encode(
+        SemanticEvent(type=SemanticEventType.RESPONSE_STARTED, metadata={"model": _MODEL})
+    )
+
+    # Legacy Chat chunks always carry the key, even when the upstream omitted ``index``.
+    assert (
+        encoder.encode(
+            SemanticEvent(
+                type=SemanticEventType.OUTPUT_ITEM,
+                item_id="call_1",
+                item=ToolCall(call_id="call_1", name="lookup"),
+                metadata={"tool_index": None},
+            )
+        )
+        == ()
+    )
+    assert (
+        encoder.encode(
+            SemanticEvent(
+                type=SemanticEventType.TOOL_ARGUMENTS_DELTA,
+                item_id="call_1",
+                delta='{"q":1}',
+                metadata={"tool_index": None, "name": "lookup"},
+            )
+        )
+        == ()
+    )
+    call_frame = encoder.encode(
+        SemanticEvent(
+            type=SemanticEventType.TERMINAL,
+            terminal=TerminalMetadata(finish_reason="tool_calls", response_status="completed"),
+        )
+    )[0]
+
+    assert call_frame["candidates"][0]["content"]["parts"] == [
+        {"functionCall": {"id": "call_1", "name": "lookup", "args": {"q": 1}}}
+    ]
+
+
+@pytest.mark.parametrize("source", ["chat", "legacy"])
+@pytest.mark.parametrize("tool_index", [0, None])
+def test_stream_encoder_starts_new_buffer_when_chat_index_is_reused(
+    source: str, tool_index: int | None
+) -> None:
+    encoder = _runtime().new_stream_encoder()
+    encoder.encode(
+        SemanticEvent(type=SemanticEventType.RESPONSE_STARTED, metadata={"model": _MODEL})
+    )
+    for index in range(2):
+        call_id = f"call_{index}"
+        if source == "legacy":
+            # Legacy chunks announce the call, then carry its ID only on item_id.
+            encoder.encode(
+                SemanticEvent(
+                    type=SemanticEventType.OUTPUT_ITEM,
+                    item_id=call_id,
+                    item=ToolCall(call_id=call_id, name="lookup"),
+                    metadata={"tool_index": tool_index},
+                )
+            )
+            fragments = [
+                ({"tool_index": tool_index, "name": "lookup"}, call_id, '{"q":'),
+                ({"tool_index": tool_index, "name": None}, None, f"{index}}}"),
+            ]
+        else:
+            # The raw Chat decoder repeats the per-index state on every fragment.
+            metadata = {"tool_index": tool_index, "call_id": call_id, "name": "lookup"}
+            fragments = [(metadata, call_id, '{"q":'), (metadata, call_id, f"{index}}}")]
+        for metadata, item_id, delta in fragments:
+            assert (
+                encoder.encode(
+                    SemanticEvent(
+                        type=SemanticEventType.TOOL_ARGUMENTS_DELTA,
+                        item_id=item_id,
+                        delta=delta,
+                        metadata=metadata,
+                    )
+                )
+                == ()
+            )
+
+    call_frame = encoder.encode(
+        SemanticEvent(
+            type=SemanticEventType.TERMINAL,
+            terminal=TerminalMetadata(finish_reason="tool_calls", response_status="completed"),
+        )
+    )[0]
+
+    assert call_frame["candidates"][0]["content"]["parts"] == [
+        {"functionCall": {"id": f"call_{index}", "name": "lookup", "args": {"q": index}}}
+        for index in range(2)
+    ]
+
+
+@pytest.mark.parametrize("event_type", ["item", "delta"])
+def test_stream_encoder_rejects_call_id_change_within_output_item(event_type: str) -> None:
+    encoder = _runtime().new_stream_encoder()
+    encoder.encode(
+        SemanticEvent(type=SemanticEventType.RESPONSE_STARTED, metadata={"model": _MODEL})
+    )
+    encoder.encode(
+        SemanticEvent(
+            type=SemanticEventType.OUTPUT_ITEM,
+            output_index=1,
+            item_id="call_1",
+            item=ToolCall(call_id="call_1", name="lookup"),
+        )
+    )
+
+    # Responses and Messages identify one item per output_index; a new ID there
+    # is a provider protocol violation rather than a new parallel call.
+    with pytest.raises(ProtocolRepresentabilityError, match="tool call ID changed"):
+        encoder.encode(
+            SemanticEvent(
+                type=SemanticEventType.OUTPUT_ITEM,
+                output_index=1,
+                item_id="call_2",
+                item=ToolCall(call_id="call_2", name="lookup"),
+            )
+            if event_type == "item"
+            else SemanticEvent(
+                type=SemanticEventType.TOOL_ARGUMENTS_DELTA,
+                output_index=1,
+                delta="{}",
+                metadata={"call_id": "call_2", "name": "lookup"},
+            )
+        )
 
 
 @pytest.mark.parametrize("tool_index", [-1, True, "1"])

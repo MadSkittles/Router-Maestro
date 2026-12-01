@@ -3280,7 +3280,10 @@ def _encode_reasoning_item(
                     "raw item ID does not match provenance",
                 )
             raw_text = _summary_text_for_raw_reasoning(raw_item, parameter=parameter)
-            if raw_text != reasoning.text:
+            # An empty summary means the carrier did not echo the visible text
+            # (for example a Gemini functionCall signature); the authenticated
+            # raw item is then authoritative. Echoed text must still match.
+            if reasoning.text and raw_text != reasoning.text:
                 reject(
                     _PROTOCOL,
                     f"{parameter}.text",

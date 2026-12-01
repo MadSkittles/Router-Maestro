@@ -121,6 +121,7 @@ class ProtocolRuntimeFactory:
         if protocol is WireProtocol.ANTHROPIC_MESSAGES:
             return AnthropicMessagesRuntime(
                 origin_provider=provider,
+                origin_binding=binding,
                 decode_opaque_state=self.decode_opaque_state,
                 encode_opaque_state=self.encode_opaque_state,
             )

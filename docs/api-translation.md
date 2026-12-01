@@ -103,10 +103,27 @@ sealed as `rmr1.<key-id>.<payload>` with AES-256-GCM. Anthropic
 `thinking.signature`/`redacted_thinking.data` carry the capsule directly. Gemini
 `thoughtSignature` carries standard Base64-encoded capsule bytes, as required
 by Gemini's JSON bytes format; request inspection and decoding unwrap that
-encoding before capsule validation. Legacy unencoded `rmr1...` Gemini carriers
-remain accepted for existing conversations. Native Gemini signatures pass
-through unchanged. Returning through a compatible Responses binding restores
-the original reasoning item. Standard Chat has no reliable opaque continuation
+encoding before capsule validation, tolerating missing padding and line breaks.
+Legacy unencoded `rmr1...` Gemini carriers remain accepted for existing
+conversations. Native Gemini signatures pass through unchanged, while Google's
+documented validator placeholders (`skip_thought_signature_validator`,
+`context_engineering_is_the_way_to_go`) carry no state and do not make a request
+an opaque continuation. Request inspection reads only part-level
+`thoughtSignature` values, never tool arguments or results.
+
+A Gemini response carries a capsule on its thought part and repeats it on the
+first following unsigned `functionCall`, where Gemini itself places the state
+of a function-calling step; clients such as gemini-cli drop thought parts from
+history but keep call signatures. On replay, a capsule on a `functionCall` is
+restored as that step's reasoning state, and a repeated capsule collapses into
+one. Returning through a compatible Responses binding restores the original
+reasoning item; when the client replayed only the carrier without the summary
+text, the authenticated raw item is replayed as-is, while echoed summary text
+must still match it. Anthropic Messages bindings record their binding
+provenance, so signed thinking blocks can be sealed for Gemini clients and
+replay with their complete streamed thinking text.
+
+Standard Chat has no reliable opaque continuation
 slot, so such a request is not eligible for generic Chat fallback. Copilot Chat
 is the narrow exception: its provider-private `reasoning_opaque` field is
 captured only on a cross-protocol attempt, sealed into a capsule, and replayed
@@ -125,9 +142,29 @@ invocation. The Gemini runtime maps these values only to semantic `call_id`,
 not the separate Responses output-item `id`. This preserves Chat
 `tool_calls[].id`/`tool_call_id` on replay, including parallel calls to the same
 function whose results arrive in a different order. Missing Gemini IDs retain
-the existing generated-ID and unambiguous-name matching behavior. Streaming
+the existing generated-ID and unambiguous-name matching behavior. A
+`functionResponse.name` that matches a prior call in the same request is implied
+by that call, so the tool loop is also representable on Responses and Messages
+transports; an unmatched result keeps its name for Gemini replay. Streaming
 Chat calls use their per-call `tool_index` when no semantic `output_index` is
-present, so parallel argument fragments remain in separate buffers.
+present, so parallel argument fragments remain in separate buffers. Upstreams
+that omit `index` or reuse it for every call start a new buffer whenever a new
+call ID arrives; for Responses and Messages, whose output indices identify one
+item, a changed call ID remains a protocol error.
+
+### Gemini client history and streaming
+
+Gemini clients replay model turns differently from how a stream delivered them.
+google-genai chat sessions (`client.chats`, `ai.chats`) record one model content
+per streamed chunk and keep a turn only when every chunk has a candidate with
+non-empty parts. Router-Maestro therefore never emits a candidate-less usage
+chunk: usage rides on the finishing chunk, which carries the final function
+calls or, otherwise, one empty text part. On request decoding, consecutive model
+contents form one assistant turn, streamed thought text is rejoined with the
+signature-only part that follows it, and redundant empty text parts are
+removed. Semantic `output_index` values are source item or content-block
+positions, not Gemini candidates, so they never reject a streamed text or
+reasoning part.
 
 ---
 

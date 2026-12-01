@@ -117,6 +117,12 @@ _NON_SUCCESS_TRANSPORT_STATUSES = {
     "client_cancelled": "cancelled",
     "unexpected_eof": "unknown",
 }
+# Google-documented placeholders that only bypass Gemini's signature validator.
+# gemini-cli adds the first one to every unsigned first functionCall of a model
+# turn. They carry no provider state, so they are not an opaque continuation.
+_GEMINI_PLACEHOLDER_SIGNATURES = frozenset(
+    {"skip_thought_signature_validator", "context_engineering_is_the_way_to_go"}
+)
 
 
 def _terminal_status_error(terminal: TerminalMetadata) -> tuple[int, str, str, str] | None:
@@ -135,6 +141,7 @@ def _terminal_status_error(terminal: TerminalMetadata) -> tuple[int, str, str, s
 class _PendingToolCall:
     """Small per-call buffer required by Gemini's object-valued functionCall."""
 
+    index: int
     call_id: str | None = None
     name: str | None = None
     kind: str = "function"
@@ -321,29 +328,36 @@ def _unwrap_reasoning_capsule(signature: str) -> str:
     """Unwrap only RM's Base64 carriers, preserving native signatures and legacy input."""
     if is_reasoning_capsule_carrier(signature):
         return signature
+    # proto3 JSON bytes may be re-serialized without padding or with MIME line
+    # breaks; capsule bytes are ASCII, so their URL-safe and standard forms match.
+    compact = "".join(signature.split())
     try:
-        decoded = base64.b64decode(signature, validate=True).decode("utf-8")
+        decoded = base64.b64decode(compact + "=" * (-len(compact) % 4), validate=True).decode(
+            "utf-8"
+        )
     except ValueError:
         return signature
     return decoded if is_reasoning_capsule_carrier(decoded) else signature
 
 
-def _thought_signatures(value: object) -> tuple[str, ...]:
-    """Collect Gemini signatures and recognize RM carriers without decrypting them."""
+def _thought_signatures(contents: object) -> tuple[str, ...]:
+    """Collect part-level signatures and recognize RM carriers without decrypting them.
+
+    Only ``contents[*].parts[*].thoughtSignature`` is a Gemini carrier. Tool
+    arguments and results are opaque user data, even when they contain JSON
+    copied from another Gemini response.
+    """
+    if not isinstance(contents, list | tuple):
+        return ()
     signatures: list[str] = []
-
-    def visit(candidate: object) -> None:
-        if isinstance(candidate, Mapping):
-            signature = candidate.get("thoughtSignature")
-            if isinstance(signature, str):
+    for content in contents:
+        parts = content.get("parts") if isinstance(content, Mapping) else None
+        if not isinstance(parts, list | tuple):
+            continue
+        for part in parts:
+            signature = part.get("thoughtSignature") if isinstance(part, Mapping) else None
+            if isinstance(signature, str) and signature not in _GEMINI_PLACEHOLDER_SIGNATURES:
                 signatures.append(_unwrap_reasoning_capsule(signature))
-            for nested in candidate.values():
-                visit(nested)
-        elif isinstance(candidate, list | tuple):
-            for nested in candidate:
-                visit(nested)
-
-    visit(value)
     return tuple(signatures)
 
 
@@ -646,7 +660,14 @@ class GeminiStreamEncoder:
         self.encode_opaque_state = encode_opaque_state
         self._terminal = False
         self._pending_error: TerminalMetadata | None = None
-        self._pending_tool_calls: dict[int, _PendingToolCall] = {}
+        # google-genai chat helpers discard a whole streamed turn when any chunk
+        # lacks a candidate with parts, so usage rides on the terminal candidate.
+        self._pending_usage: dict[str, Any] | None = None
+        # Sealed reasoning carrier repeated on the next unsigned functionCall.
+        self._carried_signature: str | None = None
+        # Buffers in arrival order, plus the buffer currently receiving each index.
+        self._pending_tool_calls: list[_PendingToolCall] = []
+        self._active_tool_calls: dict[int, _PendingToolCall] = {}
         self._flushed_tool_calls: set[int] = set()
 
     @property
@@ -689,18 +710,20 @@ class GeminiStreamEncoder:
             if event.metadata.get("output_item_done") is True:
                 return self._flush_tool_calls(self._tool_index(event))
             return ()
-        payload: dict[str, Any] = {}
-        self._put_model(payload)
         if event.type is SemanticEventType.USAGE:
             if event.usage is None:
                 reject(_PROTOCOL, "event.usage", "usage event requires Usage")
-            usage = _encode_usage(event.usage)
-            if usage is not None:
-                payload["usageMetadata"] = usage
-            return (*self._flush_tool_calls(), payload)
-        else:
-            part = self._encode_part(event)
-            payload["candidates"] = [{"content": {"role": "model", "parts": [part]}, "index": 0}]
+            # Usage values are snapshots; the latest one is emitted at the terminal.
+            self._pending_usage = _encode_usage(event.usage)
+            return ()
+        payload: dict[str, Any] = {}
+        self._put_model(payload)
+        part = self._encode_part(event)
+        if isinstance(event.item, ReasoningSummary):
+            self._carried_signature = _carried_reasoning_signature(
+                event.item, part, self._carried_signature
+            )
+        payload["candidates"] = [{"content": {"role": "model", "parts": [part]}, "index": 0}]
         return (payload,)
 
     def finish_eof(self) -> tuple[Mapping[str, Any], ...]:
@@ -717,8 +740,9 @@ class GeminiStreamEncoder:
         )
 
     def _encode_part(self, event: SemanticEvent) -> dict[str, Any]:
-        if event.output_index not in {None, 0}:
-            reject(_PROTOCOL, "event.output_index", "Gemini runtime supports candidate zero")
+        # Semantic output_index is the source output item or content block
+        # position, not a Gemini candidate. Every encoded part belongs to the
+        # one candidate this runtime emits, so the index is not a rejection key.
         if event.type is SemanticEventType.TEXT_DELTA:
             return {"text": event.delta or ""}
         if event.type is SemanticEventType.REASONING_DELTA:
@@ -786,7 +810,6 @@ class GeminiStreamEncoder:
                 }
             }
         else:
-            prefix = self._flush_tool_calls()
             finish = _FINISH_FROM_SEMANTIC.get(terminal.finish_reason or "stop")
             if finish is None:
                 reject(
@@ -794,16 +817,23 @@ class GeminiStreamEncoder:
                     "event.terminal.finish_reason",
                     f"unsupported reason {terminal.finish_reason!r}",
                 )
-            payload = {
-                "candidates": [
-                    {
-                        "content": {"role": "model", "parts": []},
-                        "finishReason": finish,
-                        "index": 0,
-                    }
-                ]
-            }
-            self._put_model(payload)
+            call_frames = self._flush_tool_calls()
+            if call_frames:
+                # Finish on the final function-call chunk, as Gemini itself does.
+                *prefix_frames, last_frame = call_frames
+                prefix = tuple(prefix_frames)
+                payload = dict(last_frame)
+            else:
+                # Gemini chat helpers reject an empty parts list, but accept an
+                # empty text part on the finishing chunk.
+                payload = {"candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}}]}
+                self._put_model(payload)
+            candidate = dict(payload["candidates"][0])
+            candidate["finishReason"] = finish
+            candidate["index"] = 0
+            payload["candidates"] = [candidate]
+            if self._pending_usage is not None:
+                payload["usageMetadata"] = self._pending_usage
         self._terminal = True
         return (*prefix, payload)
 
@@ -815,8 +845,10 @@ class GeminiStreamEncoder:
 
     def _capture_tool_item(self, event: SemanticEvent, item: ToolCall) -> None:
         index = self._tool_index(event)
-        pending = self._pending_tool_call(index)
-        pending.call_id = item.call_id or event.item_id or pending.call_id
+        call_id = item.call_id or (event.item_id if isinstance(event.item_id, str) else None)
+        pending = self._pending_tool_call(index, call_id, chat_index=event.output_index is None)
+        if call_id:
+            pending.call_id = call_id
         pending.name = item.name or pending.name
         pending.kind = item.kind
         pending.seed_arguments = item.arguments
@@ -825,14 +857,12 @@ class GeminiStreamEncoder:
 
     def _capture_tool_delta(self, event: SemanticEvent) -> None:
         index = self._tool_index(event)
-        pending = self._pending_tool_call(index)
         call_id = event.metadata.get("call_id")
         if not isinstance(call_id, str):
             call_id = event.item_id if isinstance(event.item_id, str) else None
+        pending = self._pending_tool_call(index, call_id, chat_index=event.output_index is None)
         name = event.metadata.get("name")
         if call_id:
-            if pending.call_id is not None and pending.call_id != call_id:
-                reject(_PROTOCOL, "event.item_id", "tool call ID changed within stream")
             pending.call_id = call_id
         if isinstance(name, str) and name:
             if pending.name is not None and pending.name != name:
@@ -849,28 +879,53 @@ class GeminiStreamEncoder:
             )
         pending.argument_parts.append(event.delta or "")
 
-    def _pending_tool_call(self, index: int) -> _PendingToolCall:
+    def _pending_tool_call(
+        self,
+        index: int,
+        call_id: str | None,
+        *,
+        chat_index: bool,
+    ) -> _PendingToolCall:
         if index in self._flushed_tool_calls:
             reject(_PROTOCOL, "event.output_index", "tool event arrived after completion")
-        return self._pending_tool_calls.setdefault(index, _PendingToolCall())
+        pending = self._active_tool_calls.get(index)
+        if pending is not None and call_id and pending.call_id not in {None, call_id}:
+            if not chat_index:
+                # Responses/Messages output indices identify exactly one item.
+                reject(_PROTOCOL, "event.item_id", "tool call ID changed within stream")
+            # Chat upstreams may omit or reuse ``index`` for each new call, so a
+            # new call ID is the only reliable boundary between their buffers.
+            pending = None
+        if pending is None:
+            pending = _PendingToolCall(index=index)
+            self._active_tool_calls[index] = pending
+            self._pending_tool_calls.append(pending)
+        return pending
 
     def _flush_tool_calls(
         self,
         index: int | None = None,
     ) -> tuple[Mapping[str, Any], ...]:
-        indices = (
-            [index]
-            if index is not None and index in self._pending_tool_calls
-            else sorted(self._pending_tool_calls)
-            if index is None
-            else []
+        selected = sorted(
+            (
+                pending
+                for pending in self._pending_tool_calls
+                if index is None or pending.index == index
+            ),
+            key=lambda pending: pending.index,
         )
-        if not indices:
+        if not selected:
             return ()
+        # Buffers are mutable dataclasses, so remove the selected ones by identity.
+        selected_ids = {id(pending) for pending in selected}
+        self._pending_tool_calls = [
+            pending for pending in self._pending_tool_calls if id(pending) not in selected_ids
+        ]
 
         parts = []
-        for tool_index in indices:
-            pending = self._pending_tool_calls.pop(tool_index)
+        for pending in selected:
+            tool_index = pending.index
+            self._active_tool_calls.pop(tool_index, None)
             if pending.kind != "function":
                 reject(
                     _PROTOCOL,
@@ -884,19 +939,21 @@ class GeminiStreamEncoder:
                     "tool call name is required",
                 )
             arguments = self._tool_arguments(pending, tool_index)
-            parts.append(
-                _encode_function_call(
-                    ToolCall(
-                        call_id=pending.call_id or "",
-                        name=pending.name,
-                        arguments=arguments,
-                        opaque_state=pending.opaque_state,
-                    ),
-                    parameter=f"event.tool_calls[{tool_index}]",
-                    model=self._required_model(),
-                    encode_opaque_state=self.encode_opaque_state,
-                )
+            function_call = _encode_function_call(
+                ToolCall(
+                    call_id=pending.call_id or "",
+                    name=pending.name,
+                    arguments=arguments,
+                    opaque_state=pending.opaque_state,
+                ),
+                parameter=f"event.tool_calls[{tool_index}]",
+                model=self._required_model(),
+                encode_opaque_state=self.encode_opaque_state,
             )
+            if self._carried_signature is not None and "thoughtSignature" not in function_call:
+                function_call["thoughtSignature"] = self._carried_signature
+                self._carried_signature = None
+            parts.append(function_call)
             self._flushed_tool_calls.add(tool_index)
 
         payload: dict[str, Any] = {
@@ -942,7 +999,10 @@ class GeminiStreamEncoder:
         parameter = "event.output_index"
         if index is None:
             # Chat carries parallel call indices in metadata, unlike Responses/Messages.
-            index = event.metadata.get("tool_index", 0)
+            # Legacy Chat chunks keep the key even when the upstream omitted ``index``.
+            index = event.metadata.get("tool_index")
+            if index is None:
+                index = 0
             parameter = "event.metadata.tool_index"
         if not isinstance(index, int) or isinstance(index, bool) or index < 0:
             reject(_PROTOCOL, parameter, "tool output index must be non-negative")
@@ -996,7 +1056,7 @@ def _decode_request(
     tool_choice = _decode_tool_config(body.get("toolConfig"))
     return SemanticRequest(
         model=model,
-        input=tuple(messages),
+        input=tuple(_normalize_model_turns(messages)),
         tools=_decode_tools(body.get("tools")),
         stream=stream,
         max_output_tokens=generation["max_output_tokens"],
@@ -1129,21 +1189,28 @@ def _decode_content(
         elif payload_field == "functionCall":
             if role is not MessageRole.ASSISTANT:
                 decode_reject(_PROTOCOL, path, "functionCall requires model role")
+            state = _opaque_state(
+                signature,
+                item_id=item_id,
+                model=model,
+                origin_provider=origin_provider,
+                decode_opaque_state=decode_opaque_state,
+                parameter=path,
+            )
+            foreign_reasoning = _is_foreign_state(state)
             call = _decode_function_call(
                 part.get("functionCall"),
                 parameter=f"{path}.functionCall",
                 generated_id=f"gemini-call-{content_index}-{part_index}",
-                opaque_state=_opaque_state(
-                    signature,
-                    item_id=item_id,
-                    model=model,
-                    origin_provider=origin_provider,
-                    decode_opaque_state=decode_opaque_state,
-                    parameter=path,
-                ),
+                opaque_state=None if foreign_reasoning else state,
             )
             if thought is not None:
                 decode_reject(_PROTOCOL, f"{path}.thought", "is not valid on functionCall")
+            if foreign_reasoning:
+                # Like Gemini's own signatures, an RM capsule on a functionCall is
+                # the reasoning state of that step. It is copied there because
+                # clients such as gemini-cli drop thought parts from history.
+                pending.append(ReasoningSummary("", opaque_state=state))
             pending.append(call)
             prior_calls.setdefault(call.name, []).append(call)
         elif payload_field == "functionResponse":
@@ -1152,12 +1219,21 @@ def _decode_content(
             if thought is not None or signature is not None:
                 decode_reject(_PROTOCOL, path, "functionResponse cannot carry thought metadata")
             flush()
-            name, result = _decode_function_response(
+            name, result, matched = _decode_function_response(
                 part.get("functionResponse"),
                 parameter=f"{path}.functionResponse",
                 prior_calls=prior_calls,
             )
-            messages.append(SemanticMessage(role=MessageRole.TOOL, name=name, content=(result,)))
+            # A matched call already carries the function name. Keeping it on
+            # the message too would make the tool result unrepresentable on
+            # transports whose tool outputs have no message metadata.
+            messages.append(
+                SemanticMessage(
+                    role=MessageRole.TOOL,
+                    name=None if matched else name,
+                    content=(result,),
+                )
+            )
         elif payload_field == "inlineData":
             if thought is not None or signature is not None:
                 decode_reject(_PROTOCOL, path, "inlineData cannot carry thought metadata")
@@ -1172,6 +1248,67 @@ def _decode_content(
     if not messages:
         messages.append(SemanticMessage(role=role, content=()))
     return tuple(messages)
+
+
+def _is_foreign_state(state: OpaqueState | None) -> bool:
+    """Whether opaque state came from an RM capsule rather than a Gemini upstream."""
+    return state is not None and state.origin_protocol is not _PROTOCOL
+
+
+def _normalize_model_turns(messages: list[SemanticMessage]) -> list[SemanticMessage]:
+    """Rejoin model turns that Gemini clients replay in pieces.
+
+    google-genai chat sessions replay one model content per streamed chunk, so
+    consecutive model contents form one assistant turn. Within a turn, the
+    stream's thought text precedes the signature-only part that carries the
+    sealed provider state, and the first functionCall may repeat that state.
+    """
+    merged: list[SemanticMessage] = []
+    for message in messages:
+        previous = merged[-1] if merged else None
+        if (
+            previous is not None
+            and previous.role is MessageRole.ASSISTANT
+            and message.role is MessageRole.ASSISTANT
+        ):
+            merged[-1] = SemanticMessage(
+                role=MessageRole.ASSISTANT,
+                content=(*previous.content, *message.content),
+            )
+        else:
+            merged.append(message)
+    return [
+        _normalize_model_turn(message) if message.role is MessageRole.ASSISTANT else message
+        for message in merged
+    ]
+
+
+def _normalize_model_turn(message: SemanticMessage) -> SemanticMessage:
+    parts: list[Any] = []
+    seen_states: list[OpaqueState] = []
+    for part in message.content:
+        state = part.opaque_state if isinstance(part, ReasoningSummary) else None
+        if isinstance(part, ReasoningSummary) and state is not None and _is_foreign_state(state):
+            if state in seen_states:
+                if not part.text:
+                    # The functionCall copy of a state already restored from
+                    # its thought part.
+                    continue
+            elif not part.text:
+                # Rejoin streamed thought text with its signature-only carrier.
+                texts: list[str] = []
+                while (
+                    parts
+                    and isinstance(parts[-1], ReasoningSummary)
+                    and parts[-1].opaque_state is None
+                ):
+                    texts.append(parts.pop().text)
+                part = ReasoningSummary("".join(reversed(texts)), opaque_state=state)
+            seen_states.append(state)
+        parts.append(part)
+    # A stream finishes on an empty text part, which chat helpers replay verbatim.
+    meaningful = [part for part in parts if not (isinstance(part, TextContent) and not part.text)]
+    return SemanticMessage(role=message.role, content=tuple(meaningful or parts))
 
 
 def _part_payload_fields(part: Mapping[str, Any]) -> list[str]:
@@ -1191,7 +1328,7 @@ def _opaque_state(
     decode_opaque_state: OpaqueStateDecodeHook | None,
     parameter: str,
 ) -> OpaqueState | None:
-    if signature is None:
+    if signature is None or signature in _GEMINI_PLACEHOLDER_SIGNATURES:
         return None
     signature = _unwrap_reasoning_capsule(signature)
     if is_reasoning_capsule_carrier(signature):
@@ -1258,7 +1395,8 @@ def _decode_function_response(
     *,
     parameter: str,
     prior_calls: dict[str, list[ToolCall]],
-) -> tuple[str, ToolResult]:
+) -> tuple[str, ToolResult, bool]:
+    """Decode one result and report whether it consumed a prior same-name call."""
     response = require_mapping(value, protocol=_PROTOCOL, parameter=parameter)
     reject_unknown_keys(
         response,
@@ -1273,6 +1411,7 @@ def _decode_function_response(
         allow_empty=False,
     )
     call_id = optional_string(response.get("id"), protocol=_PROTOCOL, parameter=f"{parameter}.id")
+    matched = False
     if call_id is None:
         matches = prior_calls.get(name, [])
         if len(matches) != 1:
@@ -1283,11 +1422,13 @@ def _decode_function_response(
                 f"found {len(matches)}",
             )
         call_id = matches.pop().call_id
+        matched = True
     else:
         matches = prior_calls.get(name, [])
         for index, call in enumerate(matches):
             if call.call_id == call_id:
                 matches.pop(index)
+                matched = True
                 break
     structured = require_mapping(
         response.get("response", {}),
@@ -1302,6 +1443,7 @@ def _decode_function_response(
             structured_content=structured,
             is_error=is_error,
         ),
+        matched,
     )
 
 
@@ -2002,6 +2144,24 @@ def _encode_reasoning_part(
     return payload
 
 
+def _carried_reasoning_signature(
+    reasoning: ReasoningSummary,
+    encoded: Mapping[str, Any],
+    current: str | None,
+) -> str | None:
+    """Return the sealed reasoning carrier to repeat on the next functionCall.
+
+    Gemini clients may drop thought parts from history (gemini-cli does) but
+    keep a functionCall's signature, which is where Gemini itself puts the
+    state of a function-calling step. Native Gemini signatures keep their
+    original placement.
+    """
+    signature = encoded.get("thoughtSignature")
+    if isinstance(signature, str) and _is_foreign_state(reasoning.opaque_state):
+        return signature
+    return current
+
+
 def _encode_opaque_blob(
     state: OpaqueState,
     *,
@@ -2325,6 +2485,7 @@ def _encode_response(
     encode_opaque_state: OpaqueStateEncodeHook | None,
 ) -> dict[str, Any]:
     parts = []
+    carried_signature: str | None = None
     for item_index, item in enumerate(response.output):
         content = item.content if isinstance(item, SemanticMessage) else (item,)
         if isinstance(item, SemanticMessage) and item.role is not MessageRole.ASSISTANT:
@@ -2336,23 +2497,25 @@ def _encode_response(
             elif isinstance(part, ImageContent | FileContent):
                 parts.append(_encode_data_part(part, parameter=path))
             elif isinstance(part, ToolCall):
-                parts.append(
-                    _encode_function_call(
-                        part,
-                        parameter=path,
-                        model=response.model,
-                        encode_opaque_state=encode_opaque_state,
-                    )
+                function_call = _encode_function_call(
+                    part,
+                    parameter=path,
+                    model=response.model,
+                    encode_opaque_state=encode_opaque_state,
                 )
+                if carried_signature is not None and "thoughtSignature" not in function_call:
+                    function_call["thoughtSignature"] = carried_signature
+                    carried_signature = None
+                parts.append(function_call)
             elif isinstance(part, ReasoningSummary):
-                parts.append(
-                    _encode_reasoning_part(
-                        part,
-                        parameter=path,
-                        model=response.model,
-                        encode_opaque_state=encode_opaque_state,
-                    )
+                reasoning = _encode_reasoning_part(
+                    part,
+                    parameter=path,
+                    model=response.model,
+                    encode_opaque_state=encode_opaque_state,
                 )
+                carried_signature = _carried_reasoning_signature(part, reasoning, carried_signature)
+                parts.append(reasoning)
             elif isinstance(part, RefusalContent):
                 reject(_PROTOCOL, path, "Gemini has no distinct refusal content block")
             else:

@@ -130,6 +130,47 @@ class _ResponsesOnlyProvider(BaseProvider):
         )
 
 
+class _LegacyChatToolProvider(BaseProvider):
+    """Legacy Chat provider whose stream sends each tool call without an index."""
+
+    name = "legacy-chat"
+
+    def __init__(self, *, call_count: int) -> None:
+        self.call_count = call_count
+
+    @property
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(operations=frozenset({Operation.CHAT, Operation.CHAT_STREAM}))
+
+    async def list_models(self) -> list[ModelInfo]:
+        return [ModelInfo(id="chat-model", name="chat-model", provider=self.name)]
+
+    def is_authenticated(self) -> bool:
+        return True
+
+    async def chat_completion(self, request: ChatRequest) -> ChatResponse:
+        raise AssertionError(f"stream transport expected: {request.model}")
+
+    async def chat_completion_stream(
+        self,
+        request: ChatRequest,
+    ) -> AsyncIterator[ChatStreamChunk]:
+        for index in range(self.call_count):
+            # Ollama-style upstreams send each complete call in its own chunk
+            # and omit the per-call ``index`` entirely.
+            yield ChatStreamChunk(
+                content="",
+                tool_calls=[
+                    {
+                        "id": f"call_{index}",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": json.dumps({"q": index})},
+                    }
+                ],
+            )
+        yield ChatStreamChunk(content="", finish_reason="tool_calls")
+
+
 def _router(provider: BaseProvider, *, model: str = "gpt-responses") -> Router:
     router = Router.__new__(Router)
     router.providers = {provider.name: provider}
@@ -220,6 +261,50 @@ def test_gemini_generate_content_uses_path_model_and_responses_transport() -> No
             "role": "user",
             "content": [{"type": "input_text", "text": "hello"}],
         }
+    ]
+
+
+def _stream_frames(response: httpx.Response) -> list[dict]:
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+
+
+def _stream_parts(frames: list[dict]) -> list[dict]:
+    return [
+        part
+        for frame in frames
+        for candidate in frame.get("candidates", [])
+        for part in candidate.get("content", {}).get("parts", [])
+    ]
+
+
+@pytest.mark.parametrize("call_count", [1, 2])
+def test_gemini_stream_accepts_legacy_tool_calls_without_index(call_count: int) -> None:
+    provider = _LegacyChatToolProvider(call_count=call_count)
+    model_router = _router(provider, model="chat-model")
+    app = FastAPI()
+    app.state.reasoning_capsule_codec = ReasoningCapsuleCodec(_CAPSULE_KEY)
+    app.include_router(gemini_router)
+    client = TestClient(app)
+
+    with patch("router_maestro.server.routes.gemini.get_router", return_value=model_router):
+        response = client.post(
+            "/api/gemini/v1beta/models/legacy-chat/chat-model:streamGenerateContent",
+            json={
+                **_payload(),
+                "tools": [{"functionDeclarations": [{"name": "lookup"}]}],
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    frames = _stream_frames(response)
+    assert not [frame for frame in frames if "error" in frame], frames
+    assert [part["functionCall"] for part in _stream_parts(frames)] == [
+        {"id": f"call_{index}", "name": "lookup", "args": {"q": index}}
+        for index in range(call_count)
     ]
 
 
@@ -571,7 +656,8 @@ async def test_gemini_copilot_chat_signature_and_tool_results_replay(
     finally:
         await provider.close()
 
-    assert final_parts == [{"text": "complete"}]
+    # A stream finishes on a chunk with one empty text part so chat helpers keep the turn.
+    assert [part for part in final_parts if part != {"text": ""}] == [{"text": "complete"}]
     assert len(requests) == 2
     assert all(request["stream"] is stream for request in requests)
     assistant = next(
