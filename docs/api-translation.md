@@ -147,7 +147,10 @@ function whose results arrive in a different order. Missing Gemini IDs retain
 the existing generated-ID and unambiguous-name matching behavior. A
 `functionResponse.name` that matches a prior call in the same request is implied
 by that call, so the tool loop is also representable on Responses and Messages
-transports; an unmatched result keeps its name for Gemini replay. Streaming
+transports; an unmatched result keeps its name for Gemini replay. A
+`functionResponse` is a tool result in either content role: Gemini accepts it in
+a `model` content, which Antigravity sends, and it decodes to the same tool
+message as one in a `user` content. Streaming
 Chat calls use their per-call `tool_index` when no semantic `output_index` is
 present, so parallel argument fragments remain in separate buffers. Upstreams
 that omit `index` or reuse it for every call start a new buffer whenever a new

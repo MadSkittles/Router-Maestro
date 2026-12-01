@@ -1231,8 +1231,8 @@ def _decode_content(
             pending.append(call)
             prior_calls.setdefault(call.name, []).append(call)
         elif payload_field == "functionResponse":
-            if role is not MessageRole.USER:
-                decode_reject(_PROTOCOL, path, "functionResponse requires user role")
+            # A functionResponse is a tool result whatever content role carries it;
+            # Gemini accepts it in a "model" content, which Antigravity sends.
             if thought is not None or signature is not None:
                 decode_reject(_PROTOCOL, path, "functionResponse cannot carry thought metadata")
             flush()

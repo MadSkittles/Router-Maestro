@@ -33,9 +33,10 @@ from integration_tests.conftest import (
     openai_responses_payload,
     parse_sse_events,
 )
+from router_maestro.providers.copilot import COPILOT_MODEL_ALIASES
 
 CODEX_AUTO_REVIEW_ALIAS = "codex-auto-review"
-CODEX_AUTO_REVIEW_TARGET = "gpt-5.4-mini"
+CODEX_AUTO_REVIEW_TARGET = COPILOT_MODEL_ALIASES[CODEX_AUTO_REVIEW_ALIAS]
 
 
 def test_anthropic_tool_choice_any_forces_tool(client: httpx.Client, tool_model: str):
@@ -152,7 +153,7 @@ def test_codex_auto_review_alias_routes_to_real_model(client: httpx.Client):
     ``model="codex-auto-review"``, a synthetic id that exists only on the
     ChatGPT/Codex subscription backend — not in GHC's catalog. Before the alias
     fix this 404'd at routing and Codex's approval failed. The Copilot provider
-    now aliases it to ``gpt-5.4-mini``; this asserts the live request succeeds
+    now aliases it per ``COPILOT_MODEL_ALIASES``; this asserts the live request succeeds
     (200, not 404) and that the response echoes the *resolved* target model, not
     the synthetic alias — i.e. the alias actually normalized to a real model
     rather than some unrelated fallback answering.

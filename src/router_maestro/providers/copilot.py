@@ -90,8 +90,13 @@ COPILOT_COUNT_TOKENS_PATH = "/v1/messages/count_tokens"
 # model id (with no GHC catalog entry) to a real upstream Copilot model. Codex's
 # Auto-review (guardian) mode issues Responses requests with model
 # ``codex-auto-review``, which only exists on the ChatGPT/Codex subscription
-# backend; route it to GHC's low-latency ``gpt-6-luna`` model.
-COPILOT_MODEL_ALIASES: dict[str, str] = {"codex-auto-review": "gpt-6-luna"}
+# backend; route it to GHC's low-latency ``gpt-6-luna`` model. Antigravity rates
+# each pending tool call with ``gemini-3.1-flash-lite-preview``, which GHC does
+# not serve; route it to GHC's Gemini model so the rater keeps its model family.
+COPILOT_MODEL_ALIASES: dict[str, str] = {
+    "codex-auto-review": "gpt-6-luna",
+    "gemini-3.1-flash-lite-preview": "gemini-4-neon",
+}
 
 _COPILOT_UNSUPPORTED_OPERATION_CODE = "unsupported_api_for_model"
 _COPILOT_CONTEXT_WINDOW_EXCEEDED_CODE = "model_max_prompt_tokens_exceeded"
@@ -2325,12 +2330,22 @@ _COPILOT_RESPONSES_INTERNAL_USAGE_FIELDS = frozenset(
         "num_sources_used",
     }
 )
-_COPILOT_RESPONSES_INTERNAL_INPUT_DETAIL_FIELDS = frozenset({"cache_write_tokens"})
+# Copilot reports cache writes, with a per-TTL breakdown, beside the public
+# cached-read count; neither has a Responses or semantic usage equivalent.
+_COPILOT_RESPONSES_INTERNAL_INPUT_DETAIL_FIELDS = frozenset(
+    {"cache_write_tokens", "cache_write_tokens_details"}
+)
 # Copilot can expose Azure-style prompt filtering metadata before the first
-# Chat choice. It has no public Chat/semantic equivalent and must not make a
+# Chat choice, and service advisories such as ``model_degraded_github`` on the
+# first chunk. They have no public Chat/semantic equivalent and must not make a
 # valid cross-protocol stream fail before content arrives.
 _COPILOT_CHAT_INTERNAL_RESPONSE_FIELDS = frozenset(
-    {"copilot_info_messages", "copilot_usage", "prompt_filter_results"}
+    {
+        "copilot_info_messages",
+        "copilot_usage",
+        "copilot_warning_messages",
+        "prompt_filter_results",
+    }
 )
 _COPILOT_CHAT_CHOICE_INTERNAL_FIELDS = frozenset({"content_filter_results"})
 # ``reasoning_opaque`` is Copilot-private state. Identity Chat responses must
@@ -2708,6 +2723,7 @@ class CopilotHttpExecutor(SharedHttpExecutor):
             return payload
 
         if protocol is WireProtocol.OPENAI_CHAT:
+            CopilotHttpExecutor._log_service_warnings(payload, model)
             for field in _COPILOT_CHAT_INTERNAL_RESPONSE_FIELDS:
                 payload.pop(field, None)
             choices = payload.get("choices")
@@ -2749,6 +2765,21 @@ class CopilotHttpExecutor(SharedHttpExecutor):
             for field in _COPILOT_ANTHROPIC_MESSAGE_STOP_INTERNAL_FIELDS:
                 payload.pop(field, None)
         return payload
+
+    @staticmethod
+    def _log_service_warnings(payload: Mapping[str, Any], model: str) -> None:
+        """Surface Copilot service advisories that the projection strips."""
+        warnings = payload.get("copilot_warning_messages")
+        if not isinstance(warnings, list):
+            return
+        for warning in warnings:
+            if isinstance(warning, dict):
+                logger.warning(
+                    "Copilot service warning for %s: %s %s",
+                    model,
+                    warning.get("code"),
+                    warning.get("message"),
+                )
 
     @staticmethod
     def _project_model(payload: dict[str, Any], model: str) -> None:

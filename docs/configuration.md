@@ -253,6 +253,13 @@ GEMINI_MODEL=<selected model>
 The API path still contains `v1beta` when Gemini CLI calls generation methods;
 that is the Gemini protocol version, not a Router-Maestro beta endpoint.
 
+Antigravity uses the same Gemini endpoint. Before it runs a tool call, it asks
+`gemini-3.1-flash-lite-preview` to rate the call's safety. GitHub Copilot does
+not serve that model, so the Copilot provider maps it to the bare upstream
+model ID `gemini-4-neon` through `COPILOT_MODEL_ALIASES`, like
+`codex-auto-review`. The alias is not advertised in Router-Maestro's public
+model catalog.
+
 ### 0.9 endpoint migration
 
 0.9 is the last minor release that retains Router-Maestro's old beta aliases.

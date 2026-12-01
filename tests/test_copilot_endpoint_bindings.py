@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Mapping
 from copy import deepcopy
@@ -16,6 +17,7 @@ from router_maestro.config.priorities import PrioritiesConfig
 from router_maestro.protocols import (
     ConversionMode,
     OpenAIChatRuntime,
+    OpenAIResponsesRuntime,
     RequestEnvelope,
     RequestManifest,
     SemanticEvent,
@@ -1406,6 +1408,46 @@ def test_copilot_responses_repairs_zero_public_usage_from_private_counters() -> 
     }
 
 
+@pytest.mark.asyncio
+async def test_copilot_responses_strips_cache_write_ttl_breakdown() -> None:
+    # Copilot reports cache writes per TTL beside the private cache_write_tokens count.
+    projected = CopilotHttpExecutor._project_response(
+        WireProtocol.OPENAI_RESPONSES,
+        {
+            "type": "response.completed",
+            "sequence_number": 3,
+            "response": {
+                "id": "resp_1",
+                "object": "response",
+                "model": "gpt-5.6-sol",
+                "status": "completed",
+                "output": [],
+                "usage": {
+                    "input_tokens": 64,
+                    "input_tokens_details": {
+                        "cache_write_tokens": 0,
+                        "cache_write_tokens_details": {"ttl_12h_tokens": 0, "ttl_30m_tokens": 0},
+                        "cached_tokens": 0,
+                    },
+                    "output_tokens": 37,
+                    "output_tokens_details": {"reasoning_tokens": 16},
+                    "total_tokens": 101,
+                },
+            },
+        },
+        model="gpt-5.6-sol",
+        stream=True,
+    )
+
+    assert projected["response"]["usage"]["input_tokens_details"] == {"cached_tokens": 0}
+    decoder = OpenAIResponsesRuntime(
+        provider_name="github-copilot",
+        binding_id="copilot-openai-responses",
+    ).new_stream_decoder()
+    events = decoder.decode(projected)
+    assert SemanticEventType.TERMINAL in [event.type for event in events]
+
+
 @pytest.mark.parametrize("payload", [{"future": {"kept": True}}, {"model": 42}])
 def test_copilot_model_projection_preserves_missing_or_invalid_model(payload: dict) -> None:
     expected = deepcopy(payload)
@@ -1554,6 +1596,56 @@ async def test_copilot_chat_stream_strips_prompt_filter_preamble() -> None:
         SemanticEventType.USAGE,
     ]
     assert upstream.closed is True
+
+
+@pytest.mark.asyncio
+async def test_copilot_chat_stream_strips_degraded_model_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Copilot attaches a service advisory to the first chunk while a model is degraded.
+    upstream = _TrackingStream(
+        b'data: {"id":"chat_1","created":10,"model":"gemini-4-neon","choices":'
+        b'[{"index":0,"delta":{"content":null,"role":"assistant",'
+        b'"reasoning_text":"thinking"}}],'
+        b'"copilot_warning_messages":[{"code":"model_degraded_github",'
+        b'"message":"Gemini 4 Neon is currently experiencing issues."}],'
+        b'"usage":{"completion_tokens":0,"prompt_tokens":0,"total_tokens":0},'
+        b'"copilot_usage":{"token_details":[],"total_nano_aiu":0}}\n\n'
+        b'data: {"id":"chat_1","created":10,"model":"gemini-4-neon","choices":'
+        b'[{"index":0,"delta":{"content":"pong"},"finish_reason":"stop"}],'
+        b'"usage":{"completion_tokens":5,"prompt_tokens":22,"total_tokens":27}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=upstream)
+
+    provider = CopilotProvider()
+    provider._cached_token = "token"
+    provider.ensure_token = AsyncMock()  # type: ignore[method-assign]
+    provider._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    binding = _binding(provider, WireProtocol.OPENAI_CHAT)
+    attempt = await binding.prepare_attempt(
+        model=ModelRef(provider=provider.name, upstream_id="gemini-4-neon"),
+        payload={"messages": [{"role": "user", "content": "hello"}]},
+        stream=True,
+    )
+
+    try:
+        assert binding.executor is not None
+        with caplog.at_level(logging.WARNING, logger="router_maestro.providers.copilot"):
+            frames = [frame async for frame in binding.executor.execute_stream(attempt)]
+    finally:
+        await provider.close()
+
+    assert all("copilot_warning_messages" not in frame for frame in frames)
+    assert "model_degraded_github" in caplog.text
+    decoder = OpenAIChatRuntime(
+        origin_provider=provider.name,
+        default_model="gemini-4-neon",
+    ).new_stream_decoder()
+    events = [event for frame in frames for event in decoder.decode(frame)]
+    assert SemanticEventType.TEXT_DELTA in [event.type for event in events]
 
 
 @pytest.mark.asyncio

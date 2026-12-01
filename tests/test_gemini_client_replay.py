@@ -917,3 +917,36 @@ async def test_text_turn_signature_replays_reasoning(
             _ANTHROPIC_THINKING,
             {"type": "text", "text": "Hello there."},
         ]
+
+
+@pytest.mark.asyncio
+async def test_provider_alias_serves_a_gemini_model_absent_from_the_catalog() -> None:
+    provider = _ScriptedProvider(WireProtocol.OPENAI_CHAT)
+    provider.turns = _TEXT_TURNS[WireProtocol.OPENAI_CHAT]
+    provider.model_aliases = lambda: {"gemini-3.1-flash-lite-preview": _MODEL}  # type: ignore[method-assign]
+    router = _router(provider)
+    pipeline = build_generation_pipeline(
+        router,
+        ReasoningCapsuleCodec(_CAPSULE_KEY),
+        WireProtocol.GEMINI,
+        {
+            "contents": [{"role": "user", "parts": [{"text": "Rate this tool call."}]}],
+            # Antigravity's safety rater sends MINIMAL thinking and no tools.
+            "generationConfig": {
+                "thinkingConfig": {"includeThoughts": True, "thinkingLevel": "MINIMAL"}
+            },
+        },
+        path="/api/gemini/v1beta/models/test:streamGenerateContent",
+        model="gemini-3.1-flash-lite-preview",
+        stream=True,
+    )
+
+    opened = await pipeline.dispatcher.dispatch_stream(router, pipeline.envelope)
+    frames = [
+        dict(frame)
+        async for frame in pipeline.responses.encode_stream(opened, pipeline.envelope.runtime)
+    ]
+
+    assert "Hello there." in _final_text(frames)
+    assert provider.requests[0]["model"] == _MODEL
+    assert provider.requests[0]["reasoning_effort"] == "minimal"
