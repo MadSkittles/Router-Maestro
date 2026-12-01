@@ -52,6 +52,7 @@ from router_maestro.server.dispatcher import (
     DispatchAttemptObservation,
     DispatchAttemptOutcome,
     GenerationDispatcher,
+    _source_parameter,
 )
 from router_maestro.utils.async_iterators import close_async_iterator
 from router_maestro.utils.cache import TTLCache
@@ -581,6 +582,29 @@ async def test_anthropic_top_k_rejection_uses_ingress_parameter(
     assert raised.value.parameter == "top_k"
     assert execution.calls == []
     assert envelope.materialization_count == 1
+
+
+@pytest.mark.parametrize(
+    ("thinking", "expected"),
+    [
+        ({"thinkingLevel": "high"}, "generationConfig.thinkingConfig.thinkingLevel"),
+        ({"thinkingBudget": -1}, "generationConfig.thinkingConfig.thinkingBudget"),
+    ],
+)
+def test_gemini_effort_rejection_names_the_thinking_field_the_client_sent(
+    thinking: dict[str, Any],
+    expected: str,
+) -> None:
+    envelope = RequestEnvelope(
+        GeminiRuntime(),
+        {
+            "model": "alpha/one",
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"thinkingConfig": thinking},
+        },
+    )
+
+    assert _source_parameter(envelope, "reasoning.effort") == expected
 
 
 @pytest.mark.parametrize(

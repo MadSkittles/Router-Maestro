@@ -123,6 +123,8 @@ _NON_SUCCESS_TRANSPORT_STATUSES = {
 _GEMINI_PLACEHOLDER_SIGNATURES = frozenset(
     {"skip_thought_signature_validator", "context_engineering_is_the_way_to_go"}
 )
+# Gemini 3 thinkingConfig.thinkingLevel values; each is also a semantic effort tier.
+_GEMINI_THINKING_LEVELS = ("minimal", "low", "medium", "high")
 
 
 def _terminal_status_error(terminal: TerminalMetadata) -> tuple[int, str, str, str] | None:
@@ -1794,7 +1796,7 @@ def _decode_thinking_config(value: object) -> ReasoningConfig | None:
     config = require_mapping(value, protocol=_PROTOCOL, parameter="generationConfig.thinkingConfig")
     reject_unknown_keys(
         config,
-        frozenset({"thinkingBudget", "includeThoughts"}),
+        frozenset({"thinkingBudget", "includeThoughts", "thinkingLevel"}),
         protocol=_PROTOCOL,
         parameter="generationConfig.thinkingConfig",
     )
@@ -1808,6 +1810,30 @@ def _decode_thinking_config(value: object) -> ReasoningConfig | None:
         protocol=_PROTOCOL,
         parameter="generationConfig.thinkingConfig.includeThoughts",
     )
+    level = optional_string(
+        config.get("thinkingLevel"),
+        protocol=_PROTOCOL,
+        parameter="generationConfig.thinkingConfig.thinkingLevel",
+    )
+    if level is not None:
+        # Gemini 3 replaces the token budget with a level; the API rejects both.
+        if budget is not None:
+            decode_reject(
+                _PROTOCOL,
+                "generationConfig.thinkingConfig",
+                "thinkingBudget and thinkingLevel are mutually exclusive",
+            )
+        normalized = level.lower()
+        if normalized == "thinking_level_unspecified":
+            return ReasoningConfig(enabled=True if include is True else None)
+        if normalized not in _GEMINI_THINKING_LEVELS:
+            decode_reject(
+                _PROTOCOL,
+                "generationConfig.thinkingConfig.thinkingLevel",
+                f"unsupported level {level!r}",
+            )
+        # A level is an effort tier, like Chat reasoning_effort.
+        return ReasoningConfig(enabled=True if include is True else None, effort=normalized)
     if budget is not None and budget < -1:
         decode_reject(
             _PROTOCOL,
@@ -2247,8 +2273,15 @@ def _encode_generation_config(request: SemanticRequest) -> dict[str, Any]:
 
 
 def _encode_thinking_config(reasoning: ReasoningConfig) -> dict[str, Any]:
+    if reasoning.effort in _GEMINI_THINKING_LEVELS:
+        if reasoning.enabled is False or reasoning.budget_tokens is not None:
+            reject(_PROTOCOL, "reasoning", "thinkingLevel cannot combine with a budget")
+        level_config: dict[str, Any] = {"thinkingLevel": reasoning.effort}
+        if reasoning.enabled is True:
+            level_config["includeThoughts"] = True
+        return level_config
     if reasoning.effort not in {None, "adaptive"}:
-        reject(_PROTOCOL, "reasoning.effort", "Gemini has no reasoning effort tier")
+        reject(_PROTOCOL, "reasoning.effort", "Gemini has no matching thinking level")
     if reasoning.enabled is False:
         if reasoning.budget_tokens is not None:
             reject(_PROTOCOL, "reasoning.budget_tokens", "disabled reasoning has no budget")

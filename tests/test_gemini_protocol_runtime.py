@@ -22,6 +22,7 @@ from router_maestro.protocols import (
     OpenAIResponsesRuntime,
     ProtocolDecodeError,
     ProtocolRepresentabilityError,
+    ReasoningConfig,
     ReasoningSummary,
     SemanticEvent,
     SemanticEventType,
@@ -444,6 +445,59 @@ async def test_validated_tool_mode_is_rejected_at_exact_path() -> None:
         await _runtime().decode_request(payload)
 
     assert raised.value.path == "toolConfig.functionCallingConfig.mode"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thinking", "expected"),
+    [
+        ({"thinkingLevel": "high"}, ReasoningConfig(effort="high")),
+        ({"thinkingLevel": "LOW"}, ReasoningConfig(effort="low")),
+        ({"thinkingLevel": "minimal"}, ReasoningConfig(effort="minimal")),
+        (
+            {"thinkingLevel": "medium", "includeThoughts": True},
+            ReasoningConfig(enabled=True, effort="medium"),
+        ),
+        ({"thinkingLevel": "THINKING_LEVEL_UNSPECIFIED"}, ReasoningConfig()),
+    ],
+)
+async def test_thinking_level_maps_to_reasoning_effort(
+    thinking: dict, expected: ReasoningConfig
+) -> None:
+    payload = _request(generationConfig={"thinkingConfig": thinking})
+    runtime = _runtime()
+
+    semantic = await runtime.decode_request(payload)
+
+    assert semantic.reasoning == expected
+    if expected.effort is None:
+        return
+    # Gemini 3 clients (Antigravity) send a level; every transport has a tier for it.
+    chat = await OpenAIChatRuntime().encode_request(semantic)
+    assert chat["reasoning_effort"] == expected.effort
+    responses = await OpenAIResponsesRuntime().encode_request(semantic)
+    assert responses["reasoning"]["effort"] == expected.effort
+    gemini = await runtime.encode_request(semantic)
+    assert gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"] == expected.effort
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thinking", "path"),
+    [
+        (
+            {"thinkingLevel": "high", "thinkingBudget": 1024},
+            "generationConfig.thinkingConfig",
+        ),
+        ({"thinkingLevel": "extreme"}, "generationConfig.thinkingConfig.thinkingLevel"),
+        ({"thinkingLevel": 3}, "generationConfig.thinkingConfig.thinkingLevel"),
+    ],
+)
+async def test_invalid_thinking_level_fails_at_exact_path(thinking: dict, path: str) -> None:
+    with pytest.raises(ProtocolDecodeError) as raised:
+        await _runtime().decode_request(_request(generationConfig={"thinkingConfig": thinking}))
+
+    assert raised.value.path == path
 
 
 @pytest.mark.asyncio
