@@ -257,3 +257,42 @@ def test_gemini_tool_loop_replays_client_history(
     assert any(part.get("text") or "functionCall" in part for part in final_parts), (
         f"{context}: turn two returned no answer or call: {final_frames}"
     )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["response", "stream"])
+@pytest.mark.parametrize(
+    "model_fixture",
+    [
+        pytest.param("gemini_replay_chat_model", id="copilot-chat-gemini"),
+        pytest.param("responses_only_tool_model", id="copilot-responses-gpt"),
+    ],
+)
+def test_gemini_thinking_level_is_accepted(
+    request: pytest.FixtureRequest,
+    client: httpx.Client,
+    model_fixture: str,
+    stream: bool,
+) -> None:
+    """Gemini 3 clients (Antigravity) send thinkingLevel instead of a budget."""
+    model: str = request.getfixturevalue(model_fixture)
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": "What is 17 * 23? Reply briefly."}]}],
+        "generationConfig": {
+            "maxOutputTokens": 4096,
+            "thinkingConfig": {"thinkingLevel": "HIGH", "includeThoughts": True},
+        },
+    }
+
+    status, frames, body = _post(client, model, payload, stream=stream)
+
+    assert status == 200, f"{bare_model(model)}: {status}: {body[:2000]}"
+    if stream:
+        _assert_chat_history_valid(frames)
+    text = "".join(
+        part.get("text", "")
+        for frame in frames
+        for candidate in frame.get("candidates", [])
+        for part in (candidate.get("content") or {}).get("parts", [])
+        if not part.get("thought")
+    )
+    assert "391" in text, frames

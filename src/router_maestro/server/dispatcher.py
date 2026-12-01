@@ -131,6 +131,13 @@ def _source_parameter(envelope: RequestEnvelope, parameter: str) -> str:
     if protocol is WireProtocol.GEMINI:
         generation = raw_payload.get("generationConfig")
         if isinstance(generation, Mapping):
+            thinking = generation.get("thinkingConfig")
+            if (
+                parameter == "reasoning.effort" or parameter.startswith("reasoning.effort.")
+            ) and isinstance(thinking, Mapping):
+                # Gemini 3 levels are effort tiers; budget -1 is the adaptive one.
+                if "thinkingLevel" in thinking:
+                    return "generationConfig.thinkingConfig.thinkingLevel"
             if parameter == "reasoning.enabled":
                 thinking = generation.get("thinkingConfig")
                 if isinstance(thinking, Mapping):

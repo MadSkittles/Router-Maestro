@@ -4,6 +4,17 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **Gemini 3 `thinkingLevel` is accepted.** Clients such as Antigravity send
+  `generationConfig.thinkingConfig.thinkingLevel` instead of a token budget,
+  which previously failed with `field is not representable`. The level now maps
+  to the effort tier of every transport (Chat `reasoning_effort`, Responses
+  `reasoning.effort`, Messages `output_config.effort`); combining it with
+  `thinkingBudget` is rejected, as in the Gemini API.
+
 ## v0.9.14 (2026-12-01)
 
 ### Fixed
