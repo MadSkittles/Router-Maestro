@@ -4,7 +4,7 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
-## Unreleased
+## v0.9.19 (2026-12-02)
 
 ### Fixed
 
