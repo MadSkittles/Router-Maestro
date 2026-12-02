@@ -4,6 +4,17 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **Gemini streams no longer send SSE comment keepalives.** When a Gemini
+  stream was idle for 5 seconds, for example while a model generated a long
+  tool call, Router-Maestro sent `: keepalive`. Antigravity's Go SDK failed with
+  `iterateResponseStream: invalid stream chunk: : keepalive`, and the Python
+  google-genai SDK cannot parse it either. The Gemini route now keeps idle
+  streams alive with a blank-line block, which all Gemini SDKs skip.
+
 ## v0.9.18 (2026-12-02)
 
 ### Fixed

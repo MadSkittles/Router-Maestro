@@ -382,8 +382,12 @@ completed, incomplete, failed, cancelled, or unknown. Only an explicit
 
 All shared-dispatcher streams open and prime the first valid provider frame
 before returning their HTTP stream response, so an early open/first-frame
-failure can still be non-2xx. After commitment, the Anthropic stream may emit
-protocol `ping` keepalives, and all protocols encode later failures in-stream
+failure can still be non-2xx. After commitment, idle streams receive a
+keepalive every 5 seconds. The Anthropic stream uses a protocol `ping` event.
+The Gemini stream uses a blank-line block: the Gemini SDKs reject SSE comments
+(go-genai, which Antigravity uses, fails with `invalid stream chunk: :
+keepalive`) but skip empty blocks. Other routes use an SSE comment. All
+protocols encode later failures in-stream
 without transport or model replay. The Anthropic beta alias has the same
 behavior as the stable path.
 

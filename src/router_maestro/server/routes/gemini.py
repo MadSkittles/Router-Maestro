@@ -60,6 +60,12 @@ logger = get_logger("server.routes.gemini")
 
 router = APIRouter()
 
+# Gemini SDKs reject SSE comments: go-genai (Antigravity) yields "invalid stream
+# chunk" for any non-empty block without a ``data`` prefix, and google-genai
+# parses such a line as JSON. All of them skip empty blocks, so idle Gemini
+# streams are kept alive with a blank-line block instead of ``: keepalive``.
+GEMINI_KEEPALIVE_FRAME = "\r\n\r\n"
+
 
 TEST_RESPONSE_TEXT = "This is a test response from Router-Maestro."
 
@@ -130,7 +136,10 @@ async def _dispatch_gemini_generation(
     if stream:
         opened = await pipeline.dispatcher.dispatch_stream(model_router, pipeline.envelope)
         frames = pipeline.responses.encode_stream(opened, pipeline.envelope.runtime)
-        return sse_streaming_response(_gemini_sse_frames(frames))
+        return sse_streaming_response(
+            _gemini_sse_frames(frames),
+            keepalive_frame=GEMINI_KEEPALIVE_FRAME,
+        )
 
     result = await pipeline.dispatcher.dispatch(model_router, pipeline.envelope)
     encoded = await pipeline.responses.encode_result(result, pipeline.envelope.runtime)
@@ -221,7 +230,10 @@ async def stream_generate_content(
 
     # Handle test model
     if model == "test":
-        return sse_streaming_response(_stream_test_response(model))
+        return sse_streaming_response(
+            _stream_test_response(model),
+            keepalive_frame=GEMINI_KEEPALIVE_FRAME,
+        )
 
     model_router = get_router()
     if isinstance(model_router, Router) and generation_dispatcher_is_configured(raw_request):
@@ -276,6 +288,7 @@ async def stream_generate_content(
                 opened_provider_name=provider_name,
                 include_thoughts=_include_thoughts(request),
             ),
+            keepalive_frame=GEMINI_KEEPALIVE_FRAME,
         )
     except Exception:
         await close_async_iterator(stream)
