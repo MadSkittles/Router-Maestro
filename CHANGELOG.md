@@ -4,6 +4,17 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
+## v0.9.20 (2026-12-14)
+
+### Added
+
+- **OpenAI Decisions API for GitHub Copilot and OpenAI.** Send a `POST` to
+  `/api/openai/v1/decisions` with `github-copilot/gpt-6-luna-decisions` or
+  `openai/gpt-6-luna` to get predicate, choice, or score answers. The model
+  prefix selects the provider directly, without priority routing or fallback.
+  Decisions requests support the same opt-in audit tracing as other inference
+  routes. ([#212](https://github.com/MadSkittles/Router-Maestro/pull/212))
+
 ## v0.9.19 (2026-12-02)
 
 ### Fixed
