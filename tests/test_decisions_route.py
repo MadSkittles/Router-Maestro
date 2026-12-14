@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -302,6 +303,56 @@ async def test_decisions_copilot_auth_rejection_after_retry_uses_router_error(
     assert "not_entitled" not in response.text
     assert "retry-after" not in response.headers
     assert "x-ratelimit-remaining-requests" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_decisions_copilot_strips_anthropic_beta_on_every_attempt(monkeypatch) -> None:
+    observed: list[tuple[str, str | None]] = []
+    statuses = iter([401, 200])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.append((request.headers["authorization"], request.headers.get("anthropic-beta")))
+        status_code = next(statuses)
+        if status_code == 200:
+            return _recording([], _ok())(request)
+        return httpx.Response(status_code, json={"error": "expired"}, request=request)
+
+    async def noop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    provider = CopilotProvider()
+    provider._cached_token = "copilot-token"
+    provider._token_expires = int(time.time()) + 600
+    provider._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider.ensure_token = noop  # type: ignore[method-assign]
+    monkeypatch.setenv("ROUTER_MAESTRO_API_KEY", ROUTER_KEY)
+    monkeypatch.delenv("ROUTER_MAESTRO_TRACE", raising=False)
+    snapshot = _Snapshot(PrioritiesConfig())
+    app = create_app()
+    app.state.runtime_config_repository = SimpleNamespace(read=lambda: snapshot)
+    app.state.router_owner = _Owner(
+        _Lease(SimpleNamespace(providers={"github-copilot": provider}), snapshot)
+    )
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/api/openai/v1/decisions",
+                json={
+                    "model": "github-copilot/gpt-6-luna-decisions",
+                    "input": "hi",
+                    "questions": QUESTIONS,
+                },
+                headers={
+                    "Authorization": f"Bearer {ROUTER_KEY}",
+                    "anthropic-beta": "context-management-2025-06-27",
+                },
+            )
+    finally:
+        await provider.close()
+
+    assert response.status_code == 200
+    assert observed == [("Bearer copilot-token", None), ("Bearer copilot-token", None)]
 
 
 @pytest.mark.asyncio

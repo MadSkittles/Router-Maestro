@@ -1582,6 +1582,7 @@ class CopilotProvider(BaseProvider):
                 COPILOT_DECISIONS_PATH,
                 json=payload,
                 model=model,
+                strip_anthropic_beta=True,
             )
         except httpx.TimeoutException as error:
             self._raise_timeout_error("Copilot", error, logger, provider=self.name, model=model)
