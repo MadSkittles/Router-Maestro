@@ -186,6 +186,7 @@ New integrations should use the stable paths:
 | --- | --- |
 | OpenAI Chat Completions | `/api/openai/v1/chat/completions` |
 | OpenAI Responses | `/api/openai/v1/responses` |
+| OpenAI Decisions | `/api/openai/v1/decisions` |
 | OpenAI model list | `/api/openai/v1/models` |
 | Anthropic Messages | `/api/anthropic/v1/messages` |
 | Anthropic token count | `/api/anthropic/v1/messages/count_tokens` |

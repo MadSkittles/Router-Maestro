@@ -105,6 +105,7 @@ src/router_maestro/
 │   │   ├── chat.py          # /api/openai/v1/chat/completions — OpenAI Chat API proxy
 │   │   ├── models.py        # /api/openai/v1/models — model listing
 │   │   ├── responses.py     # /api/openai/v1/responses — OpenAI Responses API (Codex)
+│   │   ├── decisions.py     # /api/openai/v1/decisions — OpenAI Decisions API proxy
 │   │   └── admin.py         # /api/admin/* — auth, config, priorities management
 │   ├── schemas/
 │   │   ├── openai.py        # Pydantic models for OpenAI API (ChatMessage, ChatCompletionRequest, etc.)
@@ -163,6 +164,7 @@ GitHub Copilot API has non-standard behaviors that require special handling:
 | `POST /api/openai/v1/chat/completions` | OpenAI Chat API | `routes/chat.py` |
 | `GET /api/openai/v1/models` | OpenAI Models API | `routes/models.py` |
 | `POST /api/openai/v1/responses` | OpenAI Responses API | `routes/responses.py` |
+| `POST /api/openai/v1/decisions` | OpenAI Decisions API (provider chosen by `provider/` model prefix) | `routes/decisions.py` |
 | `GET /api/anthropic/v1/models` | Anthropic Models API | `routes/anthropic.py` |
 | `POST /api/anthropic/v1/messages/count_tokens` | Token counting | `routes/anthropic.py` |
 | `/api/admin/*` | Admin/management | `routes/admin.py` |

@@ -50,6 +50,7 @@ from router_maestro.server.routes import (
     anthropic_beta_router,
     anthropic_router,
     chat_router,
+    decisions_router,
     gemini_router,
     models_router,
     openai_responses_beta_router,
@@ -240,6 +241,7 @@ def create_app(*, provider_registry: ProviderRegistry | None = None) -> FastAPI:
     app.include_router(models_router, dependencies=[Depends(verify_api_key)])
     app.include_router(responses_router, dependencies=[Depends(verify_api_key)])
     app.include_router(openai_responses_beta_router, dependencies=[Depends(verify_api_key)])
+    app.include_router(decisions_router, dependencies=[Depends(verify_api_key)])
     app.include_router(anthropic_router, dependencies=[Depends(verify_api_key)])
     app.include_router(anthropic_beta_router, dependencies=[Depends(verify_api_key)])
     app.include_router(gemini_router, dependencies=[Depends(verify_api_key)])

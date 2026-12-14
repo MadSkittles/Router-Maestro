@@ -70,6 +70,30 @@ credential's namespace, so file operations never enter model routing or
 cross-provider fallback. All aliases use the same authentication and lifecycle
 boundary.
 
+OpenAI's Decisions API is exposed as an identity proxy at
+`POST /api/openai/v1/decisions`. `model` must be provider-qualified: the prefix
+selects the provider and is removed before forwarding, and the rest of the JSON
+body (`input`, `questions`, prompt caching options) is forwarded unchanged with
+that provider's server-side credential.
+
+| `model` | Upstream |
+|---|---|
+| `github-copilot/gpt-6-luna-decisions` | Copilot `/v1/decisions` |
+| `openai/gpt-6-luna` | OpenAI `/decisions` |
+
+Copilot exposes Decisions under its own catalog ID `gpt-6-luna-decisions`
+(`capabilities.type: "decisions"`), not under `gpt-6-luna`, and requires a
+`name` on every question. The `Decision` response, upstream errors,
+`retry-after`, and `x-ratelimit-*` headers return unchanged, with one exception:
+a Copilot 401/403 goes through the shared Copilot auth policy, which re-mints
+the token and retries once. If the retry is also rejected, the client receives
+Router-Maestro's own authentication error with the same status; the upstream
+body and headers are not forwarded. The route does not use priority routing or
+fallback. A model ID that is not a valid `provider/model` reference (bare,
+empty segments, surrounding whitespace) returns 400, an unknown provider 404,
+and a provider without Decisions support 501. Requests are traced like other
+inference routes when `ROUTER_MAESTRO_TRACE=1` or `audit.enabled` is set.
+
 | Ingress | Preferred Copilot transports |
 |---|---|
 | Anthropic Messages | Messages → Responses → Chat |
