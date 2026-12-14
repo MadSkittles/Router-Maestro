@@ -141,6 +141,10 @@ to another provider. Other providers must choose distinct namespaces or resolve
 alias ownership explicitly. Plugin code is trusted application code, not a
 sandboxed extension.
 
+OpenAI declares `POST /api/openai/v1/decisions`. The JSON body streams to the
+OpenAI `/decisions` endpoint unchanged; the provider replaces authentication and
+the route returns the upstream status, body, and the same filtered headers.
+
 Standard endpoints such as Anthropic `count_tokens` stay shared. Providers may
 implement `count_tokens(protocol, payload, model=...)`; return `None` when no
 exact native count is available so the existing estimator can run.

@@ -1,5 +1,6 @@
 """OpenAI provider implementation."""
 
+from collections.abc import AsyncIterable, Mapping
 from typing import cast
 
 import httpx
@@ -12,6 +13,7 @@ from router_maestro.utils import get_logger
 logger = get_logger("providers.openai")
 
 OPENAI_API_URL = "https://api.openai.com/v1"
+OPENAI_DECISIONS_TIMEOUT = httpx.Timeout(connect=30.0, read=120.0, write=120.0, pool=30.0)
 
 
 class OpenAIProvider(OpenAIChatProvider):
@@ -48,6 +50,36 @@ class OpenAIProvider(OpenAIChatProvider):
             "Authorization": f"Bearer {self._get_api_key()}",
             "Content-Type": "application/json",
         }
+
+    async def decisions_request(
+        self,
+        *,
+        downstream_headers: Mapping[str, str],
+        content: AsyncIterable[bytes],
+    ) -> httpx.Response:
+        """原样转发一次 Decisions API 请求，只替换上游认证。"""
+        normalized_headers = {name.lower(): value for name, value in downstream_headers.items()}
+        headers = {
+            "Authorization": f"Bearer {self._get_api_key()}",
+            "Accept": normalized_headers.get("accept", "application/json"),
+        }
+        for name in ("content-type", "content-length"):
+            value = normalized_headers.get(name)
+            if value:
+                headers[name] = value
+
+        try:
+            async with self._http_client_pool.lease() as client:
+                return await client.post(
+                    f"{self.base_url}/decisions",
+                    headers=headers,
+                    content=content,
+                    timeout=OPENAI_DECISIONS_TIMEOUT,
+                )
+        except httpx.TimeoutException as error:
+            self._raise_timeout_error("OpenAI Decisions API", error, logger, provider=self.name)
+        except httpx.HTTPError as error:
+            self._raise_http_error("OpenAI Decisions API", error, logger, provider=self.name)
 
     async def list_models(self) -> list[ModelInfo]:
         """List available OpenAI models."""

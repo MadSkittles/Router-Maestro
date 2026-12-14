@@ -70,6 +70,15 @@ credential's namespace, so file operations never enter model routing or
 cross-provider fallback. All aliases use the same authentication and lifecycle
 boundary.
 
+OpenAI's Decisions API is exposed as an identity proxy at
+`POST /api/openai/v1/decisions`. The JSON body (`model`, `input`, `questions`,
+prompt caching options) is forwarded unchanged to the OpenAI provider's
+`/decisions` with the server-side OpenAI credential, and the `Decision`
+response, upstream errors, `retry-after`, and `x-ratelimit-*` headers return
+unchanged. The route is declared by the OpenAI plugin; it does not enter model
+routing or fallback, because only OpenAI serves Decisions models such as
+`gpt-6-luna`. Send the bare upstream model ID, without an `openai/` prefix.
+
 | Ingress | Preferred Copilot transports |
 |---|---|
 | Anthropic Messages | Messages → Responses → Chat |

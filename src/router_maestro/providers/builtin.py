@@ -8,6 +8,7 @@ from router_maestro.providers.custom_factory import create_custom_provider
 from router_maestro.providers.deepseek import DeepSeekProvider
 from router_maestro.providers.deepseek_endpoints import DEEPSEEK_ENDPOINTS
 from router_maestro.providers.openai import OpenAIProvider
+from router_maestro.providers.openai_endpoints import OPENAI_ENDPOINTS
 from router_maestro.providers.registry import ProviderPlugin, ProviderRegistry
 
 
@@ -28,7 +29,7 @@ def builtin_provider_registry() -> ProviderRegistry:
             )
             for provider, display_name, auth_type, endpoints in (
                 (CopilotProvider, "GitHub Copilot", AuthType.OAUTH, ()),
-                (OpenAIProvider, "OpenAI", AuthType.API_KEY, ()),
+                (OpenAIProvider, "OpenAI", AuthType.API_KEY, OPENAI_ENDPOINTS),
                 (AnthropicProvider, "Anthropic", AuthType.API_KEY, ()),
                 (DeepSeekProvider, "DeepSeek", AuthType.API_KEY, DEEPSEEK_ENDPOINTS),
             )

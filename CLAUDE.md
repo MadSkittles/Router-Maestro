@@ -163,6 +163,7 @@ GitHub Copilot API has non-standard behaviors that require special handling:
 | `POST /api/openai/v1/chat/completions` | OpenAI Chat API | `routes/chat.py` |
 | `GET /api/openai/v1/models` | OpenAI Models API | `routes/models.py` |
 | `POST /api/openai/v1/responses` | OpenAI Responses API | `routes/responses.py` |
+| `POST /api/openai/v1/decisions` | OpenAI Decisions API (OpenAI provider only) | `providers/openai_endpoints.py` |
 | `GET /api/anthropic/v1/models` | Anthropic Models API | `routes/anthropic.py` |
 | `POST /api/anthropic/v1/messages/count_tokens` | Token counting | `routes/anthropic.py` |
 | `/api/admin/*` | Admin/management | `routes/admin.py` |
