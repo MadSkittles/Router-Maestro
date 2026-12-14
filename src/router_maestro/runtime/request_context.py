@@ -242,6 +242,7 @@ def is_inference_path(path: str) -> bool:
         "/api/openai/v1/chat/completions",
         "/api/openai/v1/responses",
         "/api/openai/beta/v1/responses",
+        "/api/openai/v1/decisions",
         "/v1/messages",
         "/v1/messages/count_tokens",
         "/api/anthropic/v1/messages",

@@ -84,9 +84,15 @@ that provider's server-side credential.
 Copilot exposes Decisions under its own catalog ID `gpt-6-luna-decisions`
 (`capabilities.type: "decisions"`), not under `gpt-6-luna`, and requires a
 `name` on every question. The `Decision` response, upstream errors,
-`retry-after`, and `x-ratelimit-*` headers return unchanged. The route does not
-use priority routing or fallback. A bare model ID returns 400, an unknown
-provider 404, and a provider without Decisions support 501.
+`retry-after`, and `x-ratelimit-*` headers return unchanged, with one exception:
+a Copilot 401/403 goes through the shared Copilot auth policy, which re-mints
+the token and retries once. If the retry is also rejected, the client receives
+Router-Maestro's own authentication error with the same status; the upstream
+body and headers are not forwarded. The route does not use priority routing or
+fallback. A model ID that is not a valid `provider/model` reference (bare,
+empty segments, surrounding whitespace) returns 400, an unknown provider 404,
+and a provider without Decisions support 501. Requests are traced like other
+inference routes when `ROUTER_MAESTRO_TRACE=1` or `audit.enabled` is set.
 
 | Ingress | Preferred Copilot transports |
 |---|---|

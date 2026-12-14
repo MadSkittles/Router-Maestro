@@ -5,6 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, Response
 
 from router_maestro.providers.base import ProviderError, ProviderFailureKind
+from router_maestro.routing.model_ref import ModelRef
 from router_maestro.routing.router import Router
 from router_maestro.server.dependencies import get_app_router
 
@@ -23,23 +24,27 @@ async def create_decision(
     provider_id, _, upstream_model = (
         model.partition("/") if isinstance(model, str) else ("", "", "")
     )
-    if not provider_id or not upstream_model:
+    try:
+        ref = ModelRef(provider_id, upstream_model)
+    except ValueError as error:
         raise ProviderError(
             "Decisions model must be provider-qualified, "
             "for example 'github-copilot/gpt-6-luna-decisions' or 'openai/gpt-6-luna'",
             status_code=400,
             kind=ProviderFailureKind.CLIENT_REQUEST,
             parameter="model",
-        )
-    provider = model_router.providers.get(provider_id)
+        ) from error
+    provider = model_router.providers.get(ref.provider)
     if provider is None:
         raise ProviderError(
-            f"Provider '{provider_id}' not found",
+            f"Provider '{ref.provider}' not found",
             status_code=404,
             kind=ProviderFailureKind.CLIENT_REQUEST,
             parameter="model",
         )
-    upstream = await provider.decisions({**payload, "model": upstream_model}, model=upstream_model)
+    upstream = await provider.decisions(
+        {**payload, "model": ref.upstream_id}, model=ref.upstream_id
+    )
     return Response(
         content=upstream.content,
         status_code=upstream.status_code,

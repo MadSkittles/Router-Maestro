@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -11,12 +13,12 @@ import httpx
 import pytest
 
 from router_maestro.auth.storage import ApiKeyCredential
+from router_maestro.config.priorities import AuditConfig, PrioritiesConfig
 from router_maestro.providers import AnthropicProvider, CopilotProvider
 from router_maestro.providers.base import BaseProvider
 from router_maestro.providers.http_executor import ProviderHttpClientPool
 from router_maestro.providers.openai import OpenAIProvider
 from router_maestro.server.app import create_app
-from router_maestro.server.dependencies import get_app_router
 
 ROUTER_KEY = "downstream-router-key"
 QUESTIONS = [
@@ -53,7 +55,7 @@ def _openai(handler: Handler) -> OpenAIProvider:
 
 
 def _copilot(handler: Handler) -> CopilotProvider:
-    async def noop() -> None:
+    async def noop(*_args: Any, **_kwargs: Any) -> None:
         return None
 
     provider = CopilotProvider()
@@ -66,16 +68,51 @@ def _copilot(handler: Handler) -> CopilotProvider:
     return provider
 
 
+@dataclass
+class _Snapshot:
+    config: PrioritiesConfig
+    revision: str = "test"
+
+
+@dataclass
+class _Lease:
+    router: object
+    config_snapshot: _Snapshot
+    generation_id: int = 1
+
+    async def release(self) -> None:
+        return None
+
+
+@dataclass
+class _Owner:
+    lease: _Lease
+
+    async def acquire(self) -> _Lease:
+        return self.lease
+
+
 async def _post(
     monkeypatch,
     providers: dict[str, BaseProvider],
     body: Any,
     *,
     key: str | None = ROUTER_KEY,
+    trace_dir: Path | None = None,
 ) -> httpx.Response:
     monkeypatch.setenv("ROUTER_MAESTRO_API_KEY", ROUTER_KEY)
+    monkeypatch.delenv("ROUTER_MAESTRO_TRACE", raising=False)
+    snapshot = _Snapshot(
+        PrioritiesConfig(
+            audit=AuditConfig(
+                enabled=trace_dir is not None,
+                trace_dir=str(trace_dir) if trace_dir is not None else None,
+            )
+        )
+    )
     app = create_app()
-    app.dependency_overrides[get_app_router] = lambda: SimpleNamespace(providers=providers)
+    app.state.runtime_config_repository = SimpleNamespace(read=lambda: snapshot)
+    app.state.router_owner = _Owner(_Lease(SimpleNamespace(providers=providers), snapshot))
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     try:
@@ -165,6 +202,10 @@ def _unreachable(request: httpx.Request) -> httpx.Response:
     [
         ("gpt-6-luna", 400),
         ("openai/", 400),
+        ("openai/   ", 400),
+        ("openai//gpt-6-luna", 400),
+        ("openai/gpt-6-luna/", 400),
+        (" openai/gpt-6-luna", 400),
         (None, 400),
         ("unknown-provider/gpt-6-luna", 404),
         ("anthropic/gpt-6-luna", 501),
@@ -227,3 +268,67 @@ async def test_decisions_preserves_upstream_error(monkeypatch) -> None:
     assert response.content == error_body
     assert response.headers["retry-after"] == "1"
     assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_decisions_copilot_auth_rejection_after_retry_uses_router_error(
+    monkeypatch,
+) -> None:
+    upstream_body = b'{"error":{"message":"not entitled","code":"not_entitled"}}'
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            403,
+            content=upstream_body,
+            headers={
+                "content-type": "application/json",
+                "retry-after": "7",
+                "x-ratelimit-remaining-requests": "0",
+            },
+            request=request,
+        )
+
+    response = await _post(
+        monkeypatch,
+        {"github-copilot": _copilot(handler)},
+        {"model": "github-copilot/gpt-6-luna-decisions", "input": "hi", "questions": QUESTIONS},
+    )
+
+    assert len(requests) == 2
+    assert response.status_code == 403
+    assert response.content != upstream_body
+    assert "not_entitled" not in response.text
+    assert "retry-after" not in response.headers
+    assert "x-ratelimit-remaining-requests" not in response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "provider_factory"),
+    [("openai/gpt-6-luna", _openai), ("github-copilot/gpt-6-luna-decisions", _copilot)],
+)
+async def test_decisions_requests_are_traced(
+    monkeypatch, tmp_path, model, provider_factory
+) -> None:
+    provider_id = model.split("/", 1)[0]
+    requests: list[httpx.Request] = []
+
+    response = await _post(
+        monkeypatch,
+        {provider_id: provider_factory(_recording(requests, _ok()))},
+        {"model": model, "input": "hi", "questions": QUESTIONS},
+        trace_dir=tmp_path,
+    )
+
+    assert response.status_code == 200
+    trace_dirs = list(tmp_path.iterdir())
+    assert len(trace_dirs) == 1
+    assert trace_dirs[0].name == response.headers["x-request-id"]
+    records = {path.name for path in trace_dirs[0].iterdir()}
+    assert records == {"inbound.json", "upstream.json", "upstream_resp.json", "outbound.json"}
+    upstream = json.loads((trace_dirs[0] / "upstream.json").read_text(encoding="utf-8"))
+    assert upstream["url"] == str(requests[0].url)
+    upstream_resp = json.loads((trace_dirs[0] / "upstream_resp.json").read_text(encoding="utf-8"))
+    assert upstream_resp["status"] == 200
