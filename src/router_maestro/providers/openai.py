@@ -1,7 +1,6 @@
 """OpenAI provider implementation."""
 
-from collections.abc import AsyncIterable, Mapping
-from typing import cast
+from typing import Any, cast
 
 import httpx
 
@@ -51,35 +50,25 @@ class OpenAIProvider(OpenAIChatProvider):
             "Content-Type": "application/json",
         }
 
-    async def decisions_request(
-        self,
-        *,
-        downstream_headers: Mapping[str, str],
-        content: AsyncIterable[bytes],
-    ) -> httpx.Response:
-        """原样转发一次 Decisions API 请求，只替换上游认证。"""
-        normalized_headers = {name.lower(): value for name, value in downstream_headers.items()}
-        headers = {
-            "Authorization": f"Bearer {self._get_api_key()}",
-            "Accept": normalized_headers.get("accept", "application/json"),
-        }
-        for name in ("content-type", "content-length"):
-            value = normalized_headers.get(name)
-            if value:
-                headers[name] = value
-
+    async def decisions(self, payload: dict[str, Any], *, model: str) -> httpx.Response:
+        """转发到 OpenAI ``/decisions``，上游状态和响应体原样返回。"""
+        headers = self._get_headers()
         try:
             async with self._http_client_pool.lease() as client:
                 return await client.post(
                     f"{self.base_url}/decisions",
                     headers=headers,
-                    content=content,
+                    json=payload,
                     timeout=OPENAI_DECISIONS_TIMEOUT,
                 )
         except httpx.TimeoutException as error:
-            self._raise_timeout_error("OpenAI Decisions API", error, logger, provider=self.name)
+            self._raise_timeout_error(
+                "OpenAI Decisions API", error, logger, provider=self.name, model=model
+            )
         except httpx.HTTPError as error:
-            self._raise_http_error("OpenAI Decisions API", error, logger, provider=self.name)
+            self._raise_http_error(
+                "OpenAI Decisions API", error, logger, provider=self.name, model=model
+            )
 
     async def list_models(self) -> list[ModelInfo]:
         """List available OpenAI models."""

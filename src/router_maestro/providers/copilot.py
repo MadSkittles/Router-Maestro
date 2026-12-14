@@ -85,6 +85,7 @@ COPILOT_CHAT_PATH = "/chat/completions"
 COPILOT_RESPONSES_PATH = "/responses"
 COPILOT_MESSAGES_PATH = "/v1/messages"
 COPILOT_COUNT_TOKENS_PATH = "/v1/messages/count_tokens"
+COPILOT_DECISIONS_PATH = "/v1/decisions"
 
 # Internal model aliases bound to the Copilot provider. Maps a synthetic client
 # model id (with no GHC catalog entry) to a real upstream Copilot model. Codex's
@@ -1571,6 +1572,21 @@ class CopilotProvider(BaseProvider):
                 provider=self.name,
                 model=model,
             )
+
+    async def decisions(self, payload: dict[str, Any], *, model: str) -> httpx.Response:
+        """转发到 Copilot ``/v1/decisions``；401/403 之外的上游状态原样返回。"""
+        await self.ensure_token()
+        try:
+            return await self._send_with_auth_retry(
+                "POST",
+                COPILOT_DECISIONS_PATH,
+                json=payload,
+                model=model,
+            )
+        except httpx.TimeoutException as error:
+            self._raise_timeout_error("Copilot", error, logger, provider=self.name, model=model)
+        except httpx.HTTPError as error:
+            self._raise_http_error("Copilot", error, logger, provider=self.name, model=model)
 
     def _build_native_messages_payload(
         self,

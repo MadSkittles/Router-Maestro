@@ -923,6 +923,18 @@ class BaseProvider(ABC):
         """Return an exact native count, or None to use the shared estimator."""
         return None
 
+    async def decisions(self, payload: dict[str, Any], *, model: str) -> httpx.Response:
+        """转发一次 OpenAI Decisions API 请求；payload 的 model 已是上游模型 ID。"""
+        del payload
+        raise ProviderError(
+            "Provider does not support Decisions API",
+            status_code=501,
+            retryable=False,
+            kind=ProviderFailureKind.UNSUPPORTED_OPERATION,
+            provider=self.name,
+            model=model,
+        )
+
     async def ensure_token(self) -> None:
         """Ensure the provider has a valid token.
 

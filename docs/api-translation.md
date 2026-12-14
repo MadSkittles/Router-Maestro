@@ -71,13 +71,22 @@ cross-provider fallback. All aliases use the same authentication and lifecycle
 boundary.
 
 OpenAI's Decisions API is exposed as an identity proxy at
-`POST /api/openai/v1/decisions`. The JSON body (`model`, `input`, `questions`,
-prompt caching options) is forwarded unchanged to the OpenAI provider's
-`/decisions` with the server-side OpenAI credential, and the `Decision`
-response, upstream errors, `retry-after`, and `x-ratelimit-*` headers return
-unchanged. The route is declared by the OpenAI plugin; it does not enter model
-routing or fallback, because only OpenAI serves Decisions models such as
-`gpt-6-luna`. Send the bare upstream model ID, without an `openai/` prefix.
+`POST /api/openai/v1/decisions`. `model` must be provider-qualified: the prefix
+selects the provider and is removed before forwarding, and the rest of the JSON
+body (`input`, `questions`, prompt caching options) is forwarded unchanged with
+that provider's server-side credential.
+
+| `model` | Upstream |
+|---|---|
+| `github-copilot/gpt-6-luna-decisions` | Copilot `/v1/decisions` |
+| `openai/gpt-6-luna` | OpenAI `/decisions` |
+
+Copilot exposes Decisions under its own catalog ID `gpt-6-luna-decisions`
+(`capabilities.type: "decisions"`), not under `gpt-6-luna`, and requires a
+`name` on every question. The `Decision` response, upstream errors,
+`retry-after`, and `x-ratelimit-*` headers return unchanged. The route does not
+use priority routing or fallback. A bare model ID returns 400, an unknown
+provider 404, and a provider without Decisions support 501.
 
 | Ingress | Preferred Copilot transports |
 |---|---|
