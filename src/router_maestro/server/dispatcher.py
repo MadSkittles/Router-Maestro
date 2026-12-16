@@ -59,6 +59,7 @@ from router_maestro.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from router_maestro.routing.router import Router
+    from router_maestro.runtime.request_usage import RequestUsage
 
 logger = get_logger("server.dispatcher")
 
@@ -552,10 +553,12 @@ class GenerationDispatcher:
         self._runtime_resolver = runtime_resolver
 
     async def dispatch(self, router: Router, envelope: RequestEnvelope) -> DispatchResult:
+        context = get_current_request_context()
+        usage = context.start_usage(envelope.protocol.value, stream=False) if context else None
         capsule_affinity = self._capsule_affinity(envelope)
         route = await self._plan_generation_route(router, envelope, capsule_affinity)
         return await self._dispatch_route(
-            router, envelope, route, capsule_affinity=capsule_affinity
+            router, envelope, route, capsule_affinity=capsule_affinity, usage=usage
         )
 
     async def _dispatch_route(
@@ -565,6 +568,7 @@ class GenerationDispatcher:
         route: GenerationRoutePlan,
         *,
         capsule_affinity: _CapsuleAffinity | None = None,
+        usage: RequestUsage | None = None,
     ) -> DispatchResult:
         """Execute an already planned non-streaming route."""
         previous_response_affinity = self._previous_response_affinity(envelope, route)
@@ -612,6 +616,8 @@ class GenerationDispatcher:
                 try:
                     payload = await self._payload(envelope, transport)
                     self._verify_capsules_for_execution(envelope, transport)
+                    if usage is not None:
+                        usage.attempt(transport.model, transport.target_protocol.value)
                     value = await self._execution.execute(
                         transport,
                         payload,
@@ -709,6 +715,8 @@ class GenerationDispatcher:
         router: Router,
         envelope: RequestEnvelope,
     ) -> OpenedDispatchStream:
+        context = get_current_request_context()
+        usage = context.start_usage(envelope.protocol.value, stream=True) if context else None
         capsule_affinity = self._capsule_affinity(envelope)
         route = await self._plan_generation_route(router, envelope, capsule_affinity)
         previous_response_affinity = self._previous_response_affinity(envelope, route)
@@ -759,6 +767,8 @@ class GenerationDispatcher:
                 try:
                     payload = await self._payload(envelope, transport)
                     self._verify_capsules_for_execution(envelope, transport)
+                    if usage is not None:
+                        usage.attempt(transport.model, transport.target_protocol.value)
                     iterator = await self._execution.open_stream(
                         transport,
                         payload,

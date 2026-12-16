@@ -223,7 +223,8 @@ authority.
 - [Deployment Guide](docs/deployment.md) — native, Docker, VPS, Traefik/HTTPS,
   upgrades, rollback, multi-instance keys, and AI-agent prompts
 - [Metrics and Observability](docs/observability.md) — Prometheus metrics,
-  request IDs, terminal outcomes, audit artifacts, and troubleshooting
+  request IDs, per-request model and token logs, terminal outcomes, audit
+  artifacts, and troubleshooting
 - [Copilot Context Limits](docs/copilot-context-limits.md) — catalog context
   metadata and prompt/output budgeting
 - [Tool Choice Behavior](docs/tool-choice-behavior.md) — tool-choice and finish

@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 from starlette.requests import ClientDisconnect
@@ -18,6 +19,7 @@ from router_maestro.providers.base import (
 )
 from router_maestro.providers.copilot_support.auth_session import CopilotAuthSession
 from router_maestro.providers.copilot_support.transport import CopilotTransport
+from router_maestro.routing.model_ref import ModelRef
 from router_maestro.runtime.request_context import (
     RequestContext,
     RequestContextMiddleware,
@@ -169,6 +171,8 @@ async def test_cancelled_request_records_cancel_and_releases_once() -> None:
 
     async def app(scope, receive, send) -> None:
         captured.append(current_request_context())
+        usage = captured[0].start_usage("openai_responses", stream=True)
+        usage.attempt(ModelRef("deepseek", "deepseek-flash"), "openai_responses")
         started.set()
         await asyncio.Event().wait()
 
@@ -180,9 +184,18 @@ async def test_cancelled_request_records_cancel_and_releases_once() -> None:
         )
     )
     await started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    with patch("router_maestro.runtime.request_usage.logger.info") as info:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await captured[0].finalize()
+    info.assert_called_once()
+    fmt, *args = info.call_args.args
+    line = fmt % tuple(args)
+    assert "provider=deepseek model=deepseek-flash" in line
+    assert "status=- result=cancelled input_tokens=-" in line
+    assert "output_tokens=-" in line
+    assert "e2e_tps=-" in line
 
     assert lease.release_count == 1
     assert captured[0].outcome == client_cancelled_outcome()

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterator, Mapping
 from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import FastAPI
@@ -33,11 +36,14 @@ from router_maestro.runtime.reasoning_capsule import (
     ReasoningCapsulePayload,
     serialize_opaque_state,
 )
+from router_maestro.runtime.request_context import RequestContextMiddleware
+from router_maestro.server.middleware.observability import ObservabilityMiddleware
 from router_maestro.server.routes.openai_responses_beta import (
     router as responses_beta_router,
 )
 from router_maestro.server.routes.responses import router as responses_router
 from router_maestro.utils.cache import TTLCache
+from router_maestro.utils.logging import setup_logging
 
 
 class _ChatOnlyProvider(BaseProvider):
@@ -195,6 +201,12 @@ class _RawResponsesExecutor:
                     "model": attempt.model.upstream_id,
                     "status": "completed",
                     "output": [],
+                    "usage": {
+                        "input_tokens": 1000,
+                        "input_tokens_details": {"cached_tokens": 900},
+                        "output_tokens": 40,
+                        "total_tokens": 1040,
+                    },
                 },
             }
 
@@ -311,6 +323,76 @@ def _sse_events(body: str) -> list[dict[str, Any]]:
         if data_line:
             events.append(json.loads(data_line))
     return events
+
+
+@pytest.mark.parametrize(
+    ("mode", "stream", "status", "result", "output"),
+    [
+        ("identity", False, 200, "completed", "1"),
+        ("identity", True, 200, "completed", "40"),
+        ("cross", False, 200, "completed", "3"),
+        ("cross", True, 200, "completed", "3"),
+        ("before", True, 503, "failed", "-"),
+        ("after", True, 200, "failed", "-"),
+    ],
+)
+def test_one_safe_usage_record_per_responses_request(
+    monkeypatch, tmp_path: Path, mode: str, stream: bool, status: int, result: str, output: str
+) -> None:
+    monkeypatch.delenv("ROUTER_MAESTRO_TRACE", raising=False)
+    provider = (
+        _RawResponsesProvider()
+        if mode == "identity"
+        else _ChatOnlyProvider(
+            fail_before_first_frame=mode == "before", fail_after_first_frame=mode == "after"
+        )
+    )
+    model = "identity-model" if mode == "identity" else "chat-model"
+    lease = SimpleNamespace(generation_id=1, router=_router(provider, model), release=AsyncMock())
+    client = _client()
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.runtime_config_repository = SimpleNamespace(
+        read=lambda: SimpleNamespace(config=PrioritiesConfig(), revision="test")
+    )
+    app.state.router_owner = SimpleNamespace(acquire=AsyncMock(return_value=lease))
+    app.add_middleware(RequestContextMiddleware)
+    app.add_middleware(ObservabilityMiddleware)
+    payload = _payload(model=f"{provider.name}/{model}", stream=stream)
+    payload["input"] = "private prompt"
+    logger = logging.getLogger("router_maestro")
+    monkeypatch.setattr(logger, "handlers", [])
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(logger, "level", logging.INFO)
+    monkeypatch.setattr("router_maestro.utils.logging.get_log_dir", lambda: tmp_path)
+    setup_logging(console=False)
+    try:
+        response = client.post(
+            "/api/openai/v1/responses",
+            json=payload,
+            headers={
+                "X-Request-ID": "req-1234",
+                "Authorization": "Bearer private-key",
+                "X-DeepSeek-Harness-Session-Id": "private-session",
+                "User-Agent": "unrecognized/private-ua",
+            },
+        )
+    finally:
+        for handler in logger.handlers:
+            handler.close()
+    assert response.status_code == status, response.text
+    lease.release.assert_awaited_once()
+    lines = (tmp_path / "router-maestro.log").read_text().splitlines()
+    (line,) = [line for line in lines if "router_maestro.usage | Request usage:" in line]
+    assert "request_id=req-1234 client=dsh protocol=openai_responses" in line
+    assert f"stream={int(stream)} provider={provider.name} model={model}" in line
+    assert f"attempts=1 status={status} result={result}" in line
+    assert f"output_tokens={output} " in line
+    if mode == "identity" and stream:
+        assert "input_tokens=1000 cached_tokens=900" in line
+        assert "total_tokens=1040" in line
+    assert ("e2e_tps=-" in line) == (output == "-")
+    assert all(word not in line for word in ("private", "hello", "lookup", "upstream disconnected"))
 
 
 def test_stable_responses_route_crosses_to_chat_for_text_and_tools() -> None:

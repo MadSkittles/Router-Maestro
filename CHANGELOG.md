@@ -4,6 +4,16 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
+## v0.9.21 (2026-12-16)
+
+### Fixed
+
+- **Routed models and usage are visible without full audit tracing.** One
+  INFO summary per generation request records the final provider/model,
+  client hint, reported token counters, outcome, duration and end-to-end
+  throughput, including streaming and cancelled requests. See
+  [request usage logs](docs/observability.md#request-usage-logs).
+
 ## v0.9.20 (2026-12-14)
 
 ### Added
