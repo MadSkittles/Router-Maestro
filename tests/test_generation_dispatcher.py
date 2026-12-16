@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -55,6 +56,7 @@ from router_maestro.server.dispatcher import (
     _source_parameter,
 )
 from router_maestro.utils.async_iterators import close_async_iterator
+from router_maestro.utils.audit import AuditTrace
 from router_maestro.utils.cache import TTLCache
 
 
@@ -1090,7 +1092,13 @@ async def test_dispatch_records_safe_attempt_audit_and_low_cardinality_observati
     )
     audit = _AuditSpy()
     observations: list[DispatchAttemptObservation] = []
-    context = cast(RequestContext, type("Context", (), {"audit": audit})())
+    context = RequestContext(
+        request_id="test-attempts",
+        config_snapshot=Mock(revision="test"),
+        config=PrioritiesConfig(),
+        lease=Mock(generation_id=1, router=router),
+        audit=cast(AuditTrace, audit),
+    )
     token = request_context_module._current_request_context.set(context)  # type: ignore[attr-defined]
     try:
         result = await GenerationDispatcher(
@@ -1105,6 +1113,10 @@ async def test_dispatch_records_safe_attempt_audit_and_low_cardinality_observati
         request_context_module._current_request_context.reset(token)  # type: ignore[attr-defined]
 
     assert result.value == "ok"
+    assert context.usage is not None
+    assert context.usage.attempts == 2
+    assert context.usage.upstream == "openai_chat"
+    assert context.usage.model == "one"
     assert audit.attempts == [
         {
             "provider": "alpha",

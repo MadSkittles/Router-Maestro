@@ -39,6 +39,7 @@ from router_maestro.providers.base import (
     ResponsesStreamChunk,
 )
 from router_maestro.routing.transport_plan import TransportPlan
+from router_maestro.runtime.request_context import get_current_request_context
 from router_maestro.server.dispatcher import (
     DispatchResult,
     OpenedDispatchStream,
@@ -128,8 +129,12 @@ class GenerationResponseBridge:
         self._validate_ingress(plan, ingress_runtime)
         value = result.value
         public_model = plan.model.qualified_id
+        context = get_current_request_context()
+        usage = context.usage if context else None
 
         if plan.conversion_mode is ConversionMode.IDENTITY and isinstance(value, Mapping):
+            if usage is not None:
+                usage.observe_wire(value)
             return _project_raw_identity(
                 value,
                 plan.source_protocol,
@@ -142,6 +147,8 @@ class GenerationResponseBridge:
             plan,
             response_id=self._response_id_factory(plan.source_protocol),
         )
+        if usage is not None:
+            usage.observe_semantic(semantic.usage, semantic.terminal, semantic.metadata)
         semantic = replace(semantic, model=public_model)
         encoded = await ingress_runtime.encode_response(semantic)
         if not isinstance(encoded, Mapping):
@@ -179,6 +186,8 @@ class GenerationResponseBridge:
         usage_snapshot: Usage | None = None
         identity_response_snapshot: Mapping[str, Any] | None = None
         identity_sequence_number = -1
+        context = get_current_request_context()
+        usage = context.usage if context else None
 
         try:
             async for frame in source:
@@ -223,6 +232,8 @@ class GenerationResponseBridge:
                         post_terminal_usage_allowed = _identity_terminal_allows_usage_tail(
                             plan, frame
                         )
+                    if usage is not None:
+                        usage.observe_wire(frame)
                     nested_response = frame.get("response")
                     if isinstance(nested_response, Mapping):
                         identity_response_snapshot = nested_response
@@ -324,6 +335,10 @@ class GenerationResponseBridge:
                     if event.type is SemanticEventType.USAGE and event.usage is not None:
                         usage_snapshot = _merge_stream_usage(usage_snapshot, event.usage)
                         event = replace(event, usage=usage_snapshot)
+                    if usage is not None and (
+                        event.usage is not None or event.terminal is not None
+                    ):
+                        usage.observe_semantic(event.usage, event.terminal, event.metadata)
                     event = _prepare_event(event, response_id=response_id, model=public_model)
                     if event.type is SemanticEventType.TERMINAL:
                         if terminal_count:
@@ -359,6 +374,8 @@ class GenerationResponseBridge:
                     yield encoded
 
             if terminal_count == 0:
+                if usage is not None:
+                    usage.result = "unexpected_eof"
                 if mode == "raw_identity" or (
                     mode is None and plan.conversion_mode is ConversionMode.IDENTITY
                 ):
@@ -390,6 +407,11 @@ class GenerationResponseBridge:
                 terminal_count = 1
             if terminal_count != 1:  # pragma: no cover - duplicate terminals fail above
                 raise _stream_protocol_error(plan, "Invalid upstream terminal count")
+        except Exception:
+            # SSE error frames are sent under the already committed HTTP 200.
+            if usage is not None:
+                usage.result = "failed"
+            raise
         finally:
             await close_async_iterator(source)
 

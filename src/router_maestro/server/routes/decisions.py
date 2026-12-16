@@ -7,6 +7,7 @@ from fastapi import APIRouter, Body, Depends, Response
 from router_maestro.providers.base import ProviderError, ProviderFailureKind
 from router_maestro.routing.model_ref import ModelRef
 from router_maestro.routing.router import Router
+from router_maestro.runtime.request_context import get_current_request_context
 from router_maestro.server.dependencies import get_app_router
 
 router = APIRouter()
@@ -42,9 +43,21 @@ async def create_decision(
             kind=ProviderFailureKind.CLIENT_REQUEST,
             parameter="model",
         )
+    context = get_current_request_context()
+    usage = context.start_usage("openai_decisions", stream=False) if context else None
+    if usage is not None:
+        usage.attempt(ref, "openai_decisions")
     upstream = await provider.decisions(
         {**payload, "model": ref.upstream_id}, model=ref.upstream_id
     )
+    if usage is not None and upstream.is_success and len(upstream.content) <= 256 * 1024:
+        # Decisions is byte-preserving. Never require valid JSON to forward the response.
+        try:
+            body = upstream.json()
+        except (ValueError, RecursionError):
+            body = None
+        if isinstance(body, dict):
+            usage.observe_wire(body)
     return Response(
         content=upstream.content,
         status_code=upstream.status_code,

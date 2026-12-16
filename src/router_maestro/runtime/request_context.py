@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
@@ -20,6 +21,7 @@ from router_maestro.providers.base import (
     exception_outcome,
     unexpected_eof_outcome,
 )
+from router_maestro.runtime.request_usage import RequestUsage, client_label
 from router_maestro.utils.audit import AuditTrace, get_trace_dir, is_tracing_enabled
 
 if TYPE_CHECKING:
@@ -115,6 +117,8 @@ class RequestContext:
     stream_committed: bool = False
     outcome: TerminalOutcome | None = None
     status_code: int | None = None
+    usage: RequestUsage | None = None
+    _started: float = field(default_factory=time.perf_counter, init=False)
     _finalized: bool = False
     _finalize_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _inbound_recorded: bool = False
@@ -163,6 +167,8 @@ class RequestContext:
         }
 
     def append_request_body(self, body: bytes, *, complete: bool) -> None:
+        if self.audit is None:
+            return
         self._request_body.extend(body)
         if complete:
             self.record_inbound()
@@ -184,6 +190,10 @@ class RequestContext:
             if header_name.lower() == lowered:
                 return value
         return None
+
+    def start_usage(self, protocol: str, *, stream: bool) -> RequestUsage:
+        self.usage = RequestUsage(protocol, stream, started=self._started)
+        return self.usage
 
     async def finalize(
         self,
@@ -207,6 +217,13 @@ class RequestContext:
 
             async def finish() -> None:
                 try:
+                    if self.usage is not None:
+                        self.usage.log(
+                            self.request_id,
+                            client_label(self._request_headers),
+                            self.status_code,
+                            resolved_outcome,
+                        )
                     self.record_inbound()
                     if self.pipeline is not None:
                         if self.pipeline.outcome is None:

@@ -8,12 +8,13 @@ deployments. The first observability layer is intentionally narrow:
 - HTTP request duration histograms
 - low-cardinality generation transport-attempt counters
 - request IDs propagated through `X-Request-ID`
+- one content-free usage summary per dispatched generation request at INFO level
 
 Generation metrics identify entry protocol, selected upstream protocol,
 conversion mode, outcome, and whether semantic IR was materialized. Provider,
 model, and binding names are deliberately excluded from Prometheus to prevent
-unbounded labels; those identities and streaming outcomes are available through
-opt-in audit traces. The request ID connects client responses, audit
+unbounded labels. The usage log names the final provider and model; opt-in
+audit traces include each attempted binding. The request ID connects client responses, audit
 directories, and server logs. Do not infer stream success from HTTP `200`
 alone: after a stream is committed, an upstream failure or unexpected EOF is
 encoded in-stream and recorded as a non-success terminal outcome. Streaming
@@ -162,6 +163,54 @@ curl http://localhost:8080/api/openai/v1/models \
   -H "X-Request-ID: req-debug-001" \
   -i
 ```
+
+## Request usage logs
+
+At INFO level, `router_maestro.usage` writes one `Request usage:` line when a
+generation request finishes or is cancelled. This uses the normal log handlers
+and file rotation. It does not require audit tracing, a database, or any extra
+model calls. For example, to separate Copilot traffic from a personal provider:
+
+```bash
+rg 'Request usage: .* provider=github-copilot ' ~/.local/share/router-maestro/logs/router-maestro.log*
+rg 'Request usage: .* provider=deepseek ' ~/.local/share/router-maestro/logs/router-maestro.log*
+```
+
+Example (one log message):
+
+```text
+Request usage: request_id=req-1 client=dsh protocol=openai_responses stream=1 provider=deepseek model=deepseek-flash upstream=openai_responses attempts=1 status=200 result=completed input_tokens=1000 cached_tokens=900 cache_write_tokens=- output_tokens=800 reasoning_tokens=200 total_tokens=1800 elapsed_ms=2000.0 e2e_tps=400.00
+```
+
+- `protocol` is the incoming API; `upstream` is the selected transport.
+  `provider` and `model` are the routed provider and upstream model ID, not the
+  client's alias. If dispatch fails, they identify the last attempted route
+  or `unknown` if none ran. `attempts` counts generation execution attempts,
+  not internal authentication retries or Auto classifier calls.
+- `client` is a **hint**, not authenticated identity. Clients can send
+  `X-Router-Maestro-Client: hermes` (allowed: `hermes`, `dsh`, `codex`,
+  `openclaw`, `claude-code`). Otherwise RM checks for DSH header names and
+  known `Originator` or `User-Agent` products. Generic SDKs may show `unknown`.
+  Summaries do not include raw headers, session IDs, prompts, outputs, tool
+  arguments, or error bodies. Use opaque, non-sensitive request IDs.
+- `status` is the HTTP status, `result` reports completion, failure,
+  cancellation, incomplete output or unexpected EOF. `-` means unavailable,
+  **not zero**. Partial streams may only have preliminary counters.
+- Token fields use the **upstream** convention. OpenAI-style `input_tokens`
+  includes cache reads; native Anthropic Messages reports ordinary input,
+  cache reads and cache creation separately. Do not add cached or reasoning
+  tokens to totals blindly. Repeated snapshots replace earlier values.
+  Counts cover the final response, not prior failed attempts or classifier
+  usage; this is an operational log, not a billing ledger.
+- `elapsed_ms` spans request context creation through finalization, including
+  routing, retries and time to first token. `e2e_tps` is output tokens divided
+  by that duration in seconds, **not** peak decoding speed.
+
+This covers dispatched Chat, Responses, Messages and Gemini generation
+(streaming and non-streaming) and direct OpenAI Decisions calls. Decisions
+forwards bytes unchanged and only inspects successful JSON responses up to
+256 KiB for counts. Health checks, model lists, token counting and requests
+rejected before dispatch do not produce usage summaries.
 
 ## Request Lifecycle and Audit Traces
 

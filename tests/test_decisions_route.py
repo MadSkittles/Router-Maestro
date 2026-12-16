@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -181,7 +182,15 @@ async def test_decisions_routes_by_provider_prefix(
         "prompt_cache_key": "tickets-v1",
     }
 
-    response = await _post(monkeypatch, providers, body)
+    with patch("router_maestro.runtime.request_usage.logger.info") as info:
+        response = await _post(monkeypatch, providers, body)
+    info.assert_called_once()
+    fmt, *args = info.call_args.args
+    line = fmt % tuple(args)
+    assert f"provider={provider_id} model={upstream_model}" in line
+    assert "input_tokens=40 cached_tokens=0 cache_write_tokens=0 output_tokens=0" in line
+    assert "e2e_tps=0.00" in line
+    assert "tickets-v1" not in line
 
     assert response.status_code == 200
     assert response.content == DECISION_RESPONSE
