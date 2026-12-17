@@ -832,10 +832,8 @@ class BaseProvider(ABC):
         """Internal upstream aliases this provider recognizes.
 
         Maps an incoming client model id -> a real upstream model id owned by
-        this provider. Used to satisfy synthetic model names (e.g. Codex's
-        ``codex-auto-review`` guardian model) that have no catalog entry. The
-        router normalizes a matching id to ``provider/<target>`` before route
-        resolution; aliases are never added to the model catalog.
+        this provider. Bundled providers keep mappings in the deployment
+        context. This hook remains available for external plugins.
         """
         return {}
 

@@ -67,14 +67,6 @@ _DEEPSEEK_DISPLAY_NAMES = {
     "deepseek-flash": "DeepSeek-V4.1-Flash",
     "deepseek-v4-pro": "DeepSeek-V4-Pro",
 }
-_DEEPSEEK_MODEL_ALIASES = {
-    "deepseek-flash": "deepseek-flash",
-    "deepseek-v4-pro": "deepseek-v4-pro",
-    "deepseek-v4-flash": "deepseek-flash",
-    "deepseek-v4-flash-vision-exp": "deepseek-flash",
-    "deepseek/deepseek-v4-flash": "deepseek-flash",
-    "deepseek/deepseek-v4-flash-vision-exp": "deepseek-flash",
-}
 _DEEPSEEK_CONTEXT_TOKENS = 1_000_000
 _DEEPSEEK_MAX_OUTPUT_TOKENS = 384_000
 _DEEPSEEK_REASONING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"]
@@ -187,10 +179,6 @@ class DeepSeekProvider(OpenAIChatProvider):
         )
         self._generation_bindings = bindings
         return bindings
-
-    def model_aliases(self) -> Mapping[str, str]:
-        """Pin current and retired official IDs to canonical DeepSeek models."""
-        return _DEEPSEEK_MODEL_ALIASES
 
     @staticmethod
     def _failure_signal(status_code: int, body: bytes) -> ProviderFailureSignal | None:

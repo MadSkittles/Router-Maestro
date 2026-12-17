@@ -881,7 +881,13 @@ def _capsule_decoder(states: Mapping[str, OpaqueState]) -> OpaqueStateDecodeHook
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "placeholder", ["skip_thought_signature_validator", "context_engineering_is_the_way_to_go"]
+    "placeholder",
+    [
+        "skip_thought_signature_validator",
+        "context_engineering_is_the_way_to_go",
+        base64.b64encode(b"skip_thought_signature_validator").decode("ascii"),
+        base64.b64encode(b"context_engineering_is_the_way_to_go").decode("ascii").rstrip("="),
+    ],
 )
 async def test_placeholder_signatures_carry_no_opaque_state(placeholder: str) -> None:
     payload = _request(

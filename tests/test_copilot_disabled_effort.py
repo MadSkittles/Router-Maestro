@@ -7,7 +7,6 @@ import pytest
 from router_maestro.protocols import WireProtocol
 from router_maestro.providers.base import ModelInfo, ResponsesRequest
 from router_maestro.providers.copilot import (
-    COPILOT_MODEL_ALIASES,
     CopilotProvider,
     apply_copilot_chat_reasoning,
     copilot_operation_capabilities,
@@ -18,6 +17,7 @@ from router_maestro.providers.copilot_support.catalog import (
     effective_reasoning_effort_values,
 )
 from router_maestro.routing.model_ref import ModelRef
+from router_maestro.routing.router import Router
 
 _RAW_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"]
 
@@ -140,6 +140,15 @@ def test_chat_and_responses_disabled_semantics_match(disabled, model, allowed, e
     assert chat.get("reasoning_effort") == expected
 
 
+def _alias_target(provider, alias, target):
+    router = Router.__new__(Router)
+    info = ModelInfo(id=target, provider=provider.name, name=target)
+    key = f"{provider.name}/{target}"
+    router._model_aliases = {alias: key}
+    router._models_cache = {key: (provider.name, info), target: (provider.name, info)}
+    return router._normalize_model_alias(alias)
+
+
 @pytest.mark.parametrize("disabled", ["off", "none"])
 @pytest.mark.parametrize("qualified", [False, True])
 @pytest.mark.parametrize(
@@ -150,18 +159,25 @@ def test_model_alias_uses_target_effort_catalog(disabled, qualified, allowed, ex
     provider = _provider("gpt-6-luna", allowed)
     alias = "github-copilot/codex-auto-review" if qualified else "codex-auto-review"
     payload = provider._build_responses_payload(
-        ResponsesRequest(model=alias, input="hi", reasoning_effort=disabled)
+        ResponsesRequest(
+            model=_alias_target(provider, alias, "gpt-6-luna"),
+            input="hi",
+            reasoning_effort=disabled,
+        )
     )
 
     assert payload["reasoning"]["effort"] == expected
 
 
 @pytest.mark.parametrize("allowed", [None, _RAW_EFFORTS])
-def test_internal_alias_to_required_model_uses_target_compatibility_policy(monkeypatch, allowed):
-    monkeypatch.setitem(COPILOT_MODEL_ALIASES, "test-required-alias", "gpt-6.1-sol")
+def test_context_alias_to_required_model_uses_target_compatibility_policy(allowed):
     provider = _provider("gpt-6.1-sol", allowed)
     payload = provider._build_responses_payload(
-        ResponsesRequest(model="test-required-alias", input="hi", reasoning_effort="off")
+        ResponsesRequest(
+            model=_alias_target(provider, "test-required-alias", "gpt-6.1-sol"),
+            input="hi",
+            reasoning_effort="off",
+        )
     )
     assert payload["reasoning"]["effort"] == "low"
 
@@ -187,6 +203,7 @@ def test_disabled_request_does_not_enable_unknown_cold_model_from_budget(disable
 def test_compatibility_correction_does_not_mutate_or_leak_catalog_lists():
     values = deepcopy(_RAW_EFFORTS)
     effective = effective_reasoning_effort_values("github-copilot/gpt-6.1-sol", values)
+    assert effective is not None
     assert effective == _RAW_EFFORTS[1:]
     assert values == _RAW_EFFORTS
     effective.append("future")

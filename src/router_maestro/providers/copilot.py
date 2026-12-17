@@ -87,18 +87,6 @@ COPILOT_MESSAGES_PATH = "/v1/messages"
 COPILOT_COUNT_TOKENS_PATH = "/v1/messages/count_tokens"
 COPILOT_DECISIONS_PATH = "/v1/decisions"
 
-# Internal model aliases bound to the Copilot provider. Maps a synthetic client
-# model id (with no GHC catalog entry) to a real upstream Copilot model. Codex's
-# Auto-review (guardian) mode issues Responses requests with model
-# ``codex-auto-review``, which only exists on the ChatGPT/Codex subscription
-# backend; route it to GHC's low-latency ``gpt-6-luna`` model. Antigravity rates
-# each pending tool call with ``gemini-3.1-flash-lite-preview``, which GHC does
-# not serve; route it to GHC's Gemini model so the rater keeps its model family.
-COPILOT_MODEL_ALIASES: dict[str, str] = {
-    "codex-auto-review": "gpt-6-luna",
-    "gemini-3.1-flash-lite-preview": "gemini-4-neon",
-}
-
 _COPILOT_UNSUPPORTED_OPERATION_CODE = "unsupported_api_for_model"
 _COPILOT_CONTEXT_WINDOW_EXCEEDED_CODE = "model_max_prompt_tokens_exceeded"
 _MAX_COPILOT_ERROR_BODY_BYTES = 64 * 1024
@@ -587,8 +575,7 @@ class CopilotOutboundContract(OutboundContract):
         differ only in the cold-catalog path and the gpt-5.4 max_tokens rewrite, both
         preserved here.
         """
-        bare = model.split("/", 1)[1] if "/" in model else model
-        model = COPILOT_MODEL_ALIASES.get(bare, bare)
+        model = model.removeprefix("github-copilot/")
         catalog_effort_values = effective_reasoning_effort_values(model, catalog_effort_values)
         if reasoning_effort is not None:
             reasoning_effort = reasoning_effort.lower()
@@ -1239,10 +1226,6 @@ class CopilotProvider(BaseProvider):
         """Check if authenticated with GitHub Copilot."""
         return self._auth_session.is_authenticated()
 
-    def model_aliases(self) -> Mapping[str, str]:
-        """Synthetic model ids routed to real GHC models (see COPILOT_MODEL_ALIASES)."""
-        return COPILOT_MODEL_ALIASES
-
     async def ensure_token(self, force: bool = False) -> None:
         """Ensure we have a valid Copilot token, refreshing if needed.
 
@@ -1495,8 +1478,7 @@ class CopilotProvider(BaseProvider):
         isn't in it, except for verified compatibility entries with known cold
         tiers. Other missing entries fall back to the family heuristic.
         """
-        bare = model.split("/", 1)[1] if "/" in model else model
-        model = COPILOT_MODEL_ALIASES.get(bare, bare)
+        model = model.removeprefix("github-copilot/")
         return effective_reasoning_effort_values(model, self._catalog.effort_values(model))
 
     def _get_client(self) -> httpx.AsyncClient:

@@ -21,12 +21,14 @@ from router_maestro.auth.github_oauth import (
     request_device_code,
 )
 from router_maestro.auth.storage import OAuthCredential
+from router_maestro.config.contexts import ModelAliases
 from router_maestro.config.repository import (
     RuntimeConfigConflictError,
     RuntimeConfigRepository,
     RuntimeConfigSnapshot,
 )
 from router_maestro.config.settings import load_providers_config
+from router_maestro.providers.base import ProviderError
 from router_maestro.providers.registry import ProviderRegistry
 from router_maestro.routing.model_ref import catalog_model_public_id
 from router_maestro.routing.router import Router
@@ -448,6 +450,51 @@ async def refresh_models(
     finally:
         if lease is not None:
             await lease.release()
+
+
+@router.get("/model-aliases", response_model=ModelAliases)
+async def get_model_aliases(model_router: Router = Depends(get_app_router)) -> ModelAliases:
+    """Read just this deployment's mappings. Never expose the context credentials."""
+    try:
+        return model_router.alias_repository.read()
+    except (OSError, ValueError) as error:
+        raise HTTPException(500, "Could not read deployment contexts file.") from error
+
+
+@router.put("/model-aliases", response_model=ModelAliases)
+async def update_model_aliases(
+    request: ModelAliases,
+    model_router: Router = Depends(get_app_router),
+    router_owner=Depends(get_router_owner),
+) -> ModelAliases:
+    """Commit the mapping edit only after building its replacement Router."""
+    repository = model_router.alias_repository
+    try:
+        current = repository.read()
+    except (OSError, ValueError) as error:
+        raise HTTPException(500, "Could not read deployment contexts file.") from error
+    if current.revision != request.revision:
+        raise HTTPException(409, "Model aliases changed. Reload and retry.")
+    if current.model_aliases == request.model_aliases:
+        return current
+    try:
+        await model_router.validate_aliases(request.model_aliases, current.model_aliases)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except ProviderError as error:
+        raise HTTPException(503, "Model catalog unavailable. Refresh and retry.") from error
+
+    def commit_aliases() -> None:
+        nonlocal current
+        current = repository.compare_and_swap(request.revision, request.model_aliases)
+
+    try:
+        await router_owner.rebuild(before_swap=commit_aliases)
+    except RuntimeConfigConflictError as error:
+        raise HTTPException(409, "Model aliases changed. Reload and retry.") from error
+    except (OSError, ValueError) as error:
+        raise HTTPException(500, "Could not save deployment contexts file.") from error
+    return current
 
 
 # ============================================================================

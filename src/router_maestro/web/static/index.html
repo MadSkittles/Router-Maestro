@@ -263,6 +263,74 @@
       white-space: nowrap;
     }
 
+    .rm-context-actions,
+    .rm-alias-actions {
+      display: flex;
+      justify-content: flex-end;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .rm-context-actions { font-size: 12px; }
+
+    .rm-alias-editor {
+      width: min(860px, calc(100vw - 24px));
+      max-width: none;
+      max-height: 90dvh;
+      margin: auto;
+      padding: 0;
+      color: var(--rm-text);
+      border: 1px solid var(--rm-cyan);
+      background: var(--rm-panel);
+      box-shadow: 0 20px 80px rgba(0, 0, 0, 0.75);
+    }
+
+    .rm-alias-editor::backdrop {
+      background: rgba(2, 4, 8, 0.82);
+    }
+
+    .rm-alias-editor form {
+      display: flex;
+      flex-direction: column;
+      max-height: 88dvh;
+      font-size: 13px;
+    }
+
+    .rm-alias-editor .rm-panel-head { flex-wrap: wrap; }
+    .rm-alias-editor h2 { margin: 0; font-size: 15px; font-weight: 500; }
+    .rm-alias-editor .rm-count { overflow-wrap: anywhere; }
+    .rm-alias-editor p { margin: 14px 16px 6px; line-height: 1.55; }
+    .rm-alias-editor button { font-size: 12px; }
+    .rm-alias-list { overflow-y: auto; padding: 0 16px; }
+
+    .rm-alias-row {
+      display: grid;
+      gap: 10px;
+      grid-template-columns: minmax(0, 1fr) 18px minmax(0, 1.2fr) auto;
+      align-items: center;
+      padding: 10px 0;
+      border-bottom: 1px solid rgba(37, 217, 255, 0.15);
+    }
+
+    .rm-alias-row label { min-width: 0; }
+    .rm-alias-row:not(:first-child) .rm-label { display: none; }
+    .rm-alias-row:first-child { align-items: end; }
+    .rm-alias-arrow { line-height: 36px; color: var(--rm-cyan); }
+    .rm-alias-row button { color: var(--rm-dim); border-color: var(--rm-cyan-soft); }
+    .rm-alias-row button:hover:not(:disabled) { color: var(--rm-amber); }
+    .rm-alias-editor .is-error { color: var(--rm-amber); }
+    .rm-alias-footer { padding: 12px 16px; border-top: 1px solid var(--rm-cyan-soft); }
+    .rm-alias-footer output {
+      display: block;
+      margin-bottom: 12px;
+      color: var(--rm-dim);
+      overflow-wrap: anywhere;
+      line-height: 1.5;
+    }
+
+    #rm-alias-add { margin-right: auto; color: var(--rm-cyan); }
+    #rm-alias-save { color: var(--rm-cyan); background: rgba(37, 217, 255, 0.08); }
+
     .rm-panel,
     .rm-right {
       border: 1px solid var(--rm-cyan);
@@ -918,6 +986,8 @@
         grid-template-columns: 1fr auto;
       }
 
+      .rm-context-actions { grid-column: 1 / -1; justify-content: space-between; }
+
       .rm-context-picker,
       .rm-context-url {
         grid-column: 1 / -1;
@@ -944,6 +1014,17 @@
     }
 
     @media (max-width: 680px) {
+      .rm-alias-row {
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: end;
+        gap: 6px;
+      }
+      .rm-alias-row label:nth-of-type(2) { grid-column: 1 / -1; }
+      .rm-alias-row button { grid-area: 1 / 2; }
+      .rm-alias-arrow { display: none; }
+      .rm-alias-row:not(:first-child) .rm-label { display: block; }
+      .rm-alias-actions { display: grid; grid-template-columns: 1fr 1fr; }
+      #rm-alias-add { margin-right: 0; }
       .rm-grid {
         grid-template-columns: 1fr;
       }
@@ -1019,7 +1100,10 @@
               <span class="rm-label">Health RTT</span>
               <div class="rm-latency" id="rm-latency">--</div>
             </div>
-            <button class="rm-key" id="rm-key-button" type="button" disabled>COPY KEY</button>
+            <div class="rm-context-actions">
+              <button id="rm-alias-open" type="button" aria-haspopup="dialog" disabled>MODEL ALIASES</button>
+              <button class="rm-key" id="rm-key-button" type="button" disabled>COPY KEY</button>
+            </div>
           </section>
 
           <section class="rm-panel" aria-label="Available model list">
@@ -1191,6 +1275,27 @@
     </section>
   </main>
 
+  <dialog class="rm-alias-editor" id="rm-alias-editor" aria-labelledby="rm-alias-title">
+    <form id="rm-alias-form">
+      <header class="rm-panel-head">
+        <h2 id="rm-alias-title">Model aliases</h2>
+        <span class="rm-count" id="rm-alias-context"></span>
+      </header>
+      <p>Map client model IDs to models in this context. Similar spellings also match.
+        Provider model IDs take precedence.</p>
+      <div class="rm-alias-list" id="rm-alias-list"></div>
+      <footer class="rm-alias-footer">
+        <output id="rm-alias-status" aria-live="polite"></output>
+        <div class="rm-alias-actions">
+          <button id="rm-alias-add" type="button">+ ADD ALIAS</button>
+          <button id="rm-alias-reload" type="button">RELOAD</button>
+          <button id="rm-alias-cancel" type="button">CANCEL</button>
+          <button id="rm-alias-save" type="submit" disabled>SAVE ALIASES</button>
+        </div>
+      </footer>
+    </form>
+  </dialog>
+
   <script>
     (function () {
       "use strict";
@@ -1214,6 +1319,17 @@
       var contextUrl = document.getElementById("rm-context-url");
       var latency = document.getElementById("rm-latency");
       var keyButton = document.getElementById("rm-key-button");
+      var aliasOpen = document.getElementById("rm-alias-open");
+      var aliasEditor = document.getElementById("rm-alias-editor");
+      var aliasList = document.getElementById("rm-alias-list");
+      var aliasStatus = document.getElementById("rm-alias-status");
+      var aliasSave = document.getElementById("rm-alias-save");
+      var aliasAdd = document.getElementById("rm-alias-add");
+      var aliasReload = document.getElementById("rm-alias-reload");
+      var aliasCancel = document.getElementById("rm-alias-cancel");
+      var aliasSnapshot = null;
+      var aliasBusy = false;
+      var aliasLoadVersion = 0;
       var modelList = document.getElementById("rm-model-list");
       var modelCount = document.getElementById("rm-model-count");
       var selectedId = document.getElementById("rm-selected-id");
@@ -1331,6 +1447,133 @@
           option.selected = model.key === selectedKey;
           select.appendChild(option);
         });
+      }
+
+      function aliasMessage(message, isError) {
+        aliasStatus.textContent = message;
+        aliasStatus.classList.toggle("is-error", Boolean(isError));
+      }
+
+      function aliasControls(busy) {
+        aliasBusy = busy;
+        aliasList.querySelectorAll("button, select, input").forEach(function (el) {
+          el.disabled = busy;
+        });
+        aliasSave.disabled = busy || !aliasSnapshot;
+        aliasAdd.disabled = aliasSave.disabled || !concreteModels().length;
+        aliasReload.disabled = busy;
+        aliasCancel.disabled = busy && Boolean(aliasSnapshot);
+      }
+
+      function aliasRow(name, target) {
+        var row = document.createElement("div");
+        row.className = "rm-alias-row";
+        function field(title, control) {
+          var label = document.createElement("label");
+          var caption = document.createElement("span");
+          caption.className = "rm-label";
+          caption.textContent = title;
+          control.setAttribute("aria-label", title);
+          control.required = true;
+          label.append(caption, control);
+          row.appendChild(label);
+        }
+        var input = document.createElement("input");
+        input.placeholder = "Client model ID";
+        input.autocomplete = "off";
+        input.spellcheck = false;
+        input.value = name;
+        field("Client model ID", input);
+        var arrow = document.createElement("span");
+        arrow.className = "rm-alias-arrow";
+        arrow.textContent = "→";
+        row.appendChild(arrow);
+        var select = document.createElement("select");
+        select.add(new Option("Choose a target", ""));
+        concreteModels().forEach(function (model) {
+          select.add(new Option(model.key, model.key));
+        });
+        if (target && !modelByKey(target)) {
+          select.add(new Option(target + " (unavailable)", target));
+        }
+        select.value = target;
+        function showTarget() {
+          select.title = select.value;
+          select.classList.toggle("is-error", Boolean(select.value && !modelByKey(select.value)));
+        }
+        showTarget();
+        select.addEventListener("change", showTarget);
+        field("Target model", select);
+        var remove = document.createElement("button");
+        remove.type = "button";
+        remove.textContent = "REMOVE";
+        remove.addEventListener("click", function () {
+          row.remove();
+          aliasMessage("Removal pending. Save aliases to apply.");
+          (aliasAdd.disabled ? aliasSave : aliasAdd).focus();
+        });
+        row.appendChild(remove);
+        aliasList.appendChild(row);
+        return input;
+      }
+
+      async function loadAliases() {
+        var context = state.context;
+        var version = ++aliasLoadVersion;
+        aliasSnapshot = null;
+        clearElement(aliasList);
+        aliasControls(true);
+        aliasMessage("Loading aliases…");
+        document.getElementById("rm-alias-context").textContent = context.name;
+        try {
+          var current = await api("/api/contexts/" + encodeURIComponent(context.name) + "/model-aliases");
+          if (!aliasEditor.open || version !== aliasLoadVersion || context !== state.context) {
+            return;
+          }
+          aliasSnapshot = current;
+          var names = Object.keys(current.model_aliases).sort();
+          names.forEach(function (name) { aliasRow(name, current.model_aliases[name]); });
+          aliasMessage(names.length
+            ? "Changes apply to all clients using this server."
+            : "No aliases configured.");
+        } catch (error) {
+          if (version === aliasLoadVersion) { aliasMessage(error.message, true); }
+        } finally {
+          if (version === aliasLoadVersion) { aliasControls(false); }
+        }
+      }
+
+      async function saveAliases(event) {
+        event.preventDefault();
+        if (!aliasSnapshot || aliasBusy) { return; }
+        var aliases = Object.create(null);
+        var rows = aliasList.querySelectorAll(".rm-alias-row");
+        for (var row of rows) {
+          var input = row.querySelector("input");
+          var name = input.value.trim();
+          if (!name || name in aliases) {
+            aliasMessage("Enter a unique client model ID for each row.", true);
+            input.focus();
+            return;
+          }
+          aliases[name] = row.querySelector("select").value;
+        }
+        var nameOfContext = state.context.name;
+        aliasControls(true);
+        aliasMessage("Saving aliases…");
+        try {
+          await api("/api/contexts/" + encodeURIComponent(nameOfContext) + "/model-aliases", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ revision: aliasSnapshot.revision, model_aliases: aliases })
+          });
+          aliasEditor.close();
+          setStatus("MODEL ALIASES SAVED // " + nameOfContext.toUpperCase(), false);
+        } catch (error) {
+          aliasMessage(error.message, true);
+        } finally {
+          aliasControls(false);
+        }
       }
 
       function priorityChainValues() {
@@ -1762,6 +2005,7 @@
         latency.textContent = "PING...";
         latency.classList.remove("is-error");
         keyButton.disabled = !context.has_api_key;
+        aliasOpen.disabled = true;
         modelCount.textContent = "LOADING CATALOG...";
         showModelMessage("Loading selected context...", false);
         setCatalogControlsDisabled(true);
@@ -1793,6 +2037,7 @@
             return;
           }
           configureModels(catalog);
+          aliasOpen.disabled = false;
           setStatus(name.toUpperCase() + " CATALOG READY // " + state.models.length + " MODELS", false);
         } catch (error) {
           if (error.name === "AbortError" || version !== state.requestVersion) {
@@ -1800,6 +2045,7 @@
           }
           state.models = [];
           state.selectedModel = null;
+          aliasOpen.disabled = false;
           modelCount.textContent = "CATALOG ERROR";
           showModelMessage(error.message, true);
           setCatalogControlsDisabled(true);
@@ -2091,6 +2337,18 @@
           applyButton.disabled = false;
         }
       }
+
+      aliasOpen.addEventListener("click", function () {
+        aliasEditor.showModal();
+        loadAliases();
+      });
+      aliasAdd.addEventListener("click", function () { aliasRow("", "").focus(); });
+      aliasReload.addEventListener("click", loadAliases);
+      aliasCancel.addEventListener("click", function () { aliasEditor.close(); });
+      aliasEditor.addEventListener("cancel", function (event) {
+        if (aliasBusy && aliasSnapshot) { event.preventDefault(); }
+      });
+      document.getElementById("rm-alias-form").addEventListener("submit", saveAliases);
 
       contextSelect.addEventListener("change", function () {
         loadContext(contextSelect.value);

@@ -828,3 +828,63 @@ def test_portal_rejects_non_loopback_host_header(tmp_path: Path) -> None:
     with TestClient(app) as client:
         response = client.get("/", headers={"Host": "attacker.example"})
     assert response.status_code == 400
+
+
+def test_portal_edits_only_selected_server_aliases_and_reports_conflicts(tmp_path):
+    snapshot = {"revision": "a" * 64, "model_aliases": {"flash": "custom/flash"}}
+    edits = []
+
+    def serve(request: httpx.Request):
+        assert request.url == "https://router.example/api/admin/model-aliases"
+        assert request.headers["Authorization"] == "Bearer sk-rm-secret"
+        if request.method == "GET":
+            return httpx.Response(200, json=snapshot)
+        assert request.method == "PUT"
+        replacement = json.loads(request.content)
+        if replacement["revision"] != snapshot["revision"]:
+            return httpx.Response(409, json={"detail": "Reload aliases"})
+        edits.append(replacement)
+        snapshot.update(replacement, revision="b" * 64)
+        return httpx.Response(200, json=snapshot)
+
+    app = create_portal_app(_service(tmp_path, transport=httpx.MockTransport(serve)))
+    with TestClient(app) as client:
+        path = "/api/contexts/hk/model-aliases"
+        assert 'id="rm-alias-open"' in client.get("/").text
+        read = client.get(path)
+        assert read.json() == snapshot
+        assert "sk-rm-secret" not in read.text
+        updated = {**read.json(), "model_aliases": {"swift": "custom/flash"}}
+        result = client.put(path, json=updated)
+        assert edits == [updated]
+        assert result.json() == snapshot
+        assert result.json()["revision"] == "b" * 64
+        stale = client.put(path, json=updated)
+        assert stale.status_code == 409
+        assert stale.json()["detail"] == "Reload aliases"
+        assert client.get("/api/contexts/unknown/model-aliases").status_code == 404
+        assert "sk-rm-secret" not in result.text
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (401, {"detail": "Invalid API key"}, "Invalid API key"),
+        (403, {}, "Authentication failed"),
+        (404, {"detail": "Not Found"}, "server needs an update"),
+        (422, {"detail": "Conflicting model ID"}, "Conflicting model ID"),
+        (503, {"detail": "Model catalog unavailable. Refresh and retry."}, "Refresh and retry"),
+        (503, None, "Model catalog unavailable"),
+    ],
+)
+def test_portal_alias_failures_keep_actionable_errors(tmp_path, status, body, expected):
+    def serve(_request):
+        if body is None:
+            return httpx.Response(status, text="Service Unavailable")
+        return httpx.Response(status, json=body)
+
+    app = create_portal_app(_service(tmp_path, transport=httpx.MockTransport(serve)))
+    with TestClient(app) as client:
+        response = client.get("/api/contexts/hk/model-aliases")
+        assert response.status_code == status
+        assert expected in response.text

@@ -4,6 +4,23 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
+## Unreleased
+
+### Added
+
+- Manage [model aliases](docs/configuration.md#model-aliases) per deployment
+  with `router-maestro model alias` or **Model Aliases** in the local portal.
+  The eight existing mappings are editable defaults. Alias lookup supports
+  fuzzy matches and protects real provider IDs.
+
+### Fixed
+
+- A Gemini client can switch between Gemini models on Copilot Chat in the
+  same conversation. Router-Maestro checks the full history, keeps visible
+  messages and tool results, and replays only the selected model's reasoning.
+- Antigravity's conversation titles can use the unsuffixed Flash Lite ID
+  through the default preview alias.
+
 ## v0.9.21 (2026-12-16)
 
 ### Fixed

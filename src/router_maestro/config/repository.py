@@ -7,7 +7,8 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from router_maestro.config.paths import PRIORITIES_FILE
+from router_maestro.config.contexts import ContextsConfig, ModelAliases, default_model_aliases
+from router_maestro.config.paths import CONTEXTS_FILE, PRIORITIES_FILE
 from router_maestro.config.priorities import PrioritiesConfig
 from router_maestro.config.settings import load_config, write_json_owner_only
 
@@ -137,3 +138,48 @@ class RuntimeConfigRepository:
                 json.loads(replacement_snapshot.canonical_json),
             )
             return replacement_snapshot
+
+
+class ModelAliasRepository:
+    """Manage the local deployment independently of the CLI's current context."""
+
+    def __init__(self, path: Path = CONTEXTS_FILE) -> None:
+        self.path = path
+        self._lock = _lock_for_path(path)
+
+    def _load(self) -> dict:
+        # Never overwrite a damaged credential file with fallback settings.
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            ContextsConfig.model_validate(raw)
+        except FileNotFoundError:
+            return ContextsConfig.get_default().model_dump(mode="json")
+        except ValueError:
+            raise ValueError("Invalid deployment contexts file") from None
+        return raw
+
+    @staticmethod
+    def _snapshot(raw: dict) -> ModelAliases:
+        local = raw.get("contexts", {}).get("local", {})
+        aliases = local["model_aliases"] if "model_aliases" in local else default_model_aliases()
+        revision = runtime_config_revision(json.dumps(aliases, sort_keys=True).encode())
+        return ModelAliases(model_aliases=aliases, revision=revision)
+
+    def read(self) -> ModelAliases:
+        with self._lock:
+            return self._snapshot(self._load())
+
+    def compare_and_swap(self, revision: str, aliases: dict[str, str]) -> ModelAliases:
+        with self._lock:
+            raw = self._load()
+            current = self._snapshot(raw)
+            if current.revision != revision:
+                raise RuntimeConfigConflictError(
+                    expected_revision=revision, current_revision=current.revision
+                )
+            local = raw.setdefault("contexts", {}).setdefault(
+                "local", {"endpoint": "http://localhost:8080"}
+            )
+            local["model_aliases"] = aliases.copy()
+            write_json_owner_only(self.path, raw)
+            return self._snapshot(raw)

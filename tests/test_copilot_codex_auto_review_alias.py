@@ -1,27 +1,18 @@
-"""Internal alias: Codex's ``codex-auto-review`` guardian model → GHC.
-
-OpenAI Codex's Auto-review mode issues Responses requests with model
-``codex-auto-review``, a synthetic id that only exists on the ChatGPT/Codex
-subscription backend — it is absent from GitHub Copilot's catalog and from the
-public OpenAI API, so it otherwise 404s at routing. The Copilot provider
-declares an internal alias (``COPILOT_MODEL_ALIASES``) that the router
-normalizes to a real GHC model before route resolution. These tests pin that
-contract at both the provider declaration and the two routing chokepoints
-(``plan_route`` and ``_resolve_provider``), and prove the alias never leaks into
-the public catalog.
-"""
+"""Context defaults must work at every routing boundary without catalog pollution."""
 
 import pytest
 
 from router_maestro.config import PrioritiesConfig
+from router_maestro.config.contexts import default_model_aliases
 from router_maestro.providers import (
     ChatRequest,
     ChatResponse,
+    ChatStreamChunk,
     ModelInfo,
     ProviderError,
 )
 from router_maestro.providers.base import BaseProvider
-from router_maestro.providers.copilot import COPILOT_MODEL_ALIASES, CopilotProvider
+from router_maestro.providers.copilot import CopilotProvider
 from router_maestro.routing.capabilities import Operation, ProviderCapabilities
 from router_maestro.routing.model_ref import ModelRef
 from router_maestro.routing.router import CACHE_TTL_SECONDS, Router
@@ -32,12 +23,7 @@ TARGET = "gpt-6-luna"
 
 
 class AliasCopilotMock(BaseProvider):
-    """Stand-in for the Copilot provider that declares the guardian alias.
-
-    Mirrors the real ``CopilotProvider.model_aliases()`` contract without any
-    network/auth dependency, and exposes ``gpt-6-luna`` with ``/responses``
-    support so a normalized alias has a real catalog target to resolve against.
-    """
+    """An offline catalog exposing only the target."""
 
     name = "github-copilot"
 
@@ -58,7 +44,7 @@ class AliasCopilotMock(BaseProvider):
         return ChatResponse(content="x", model=request.model, finish_reason="stop")
 
     async def chat_completion_stream(self, request: ChatRequest):
-        yield ChatResponse(content="x", model=request.model, finish_reason="stop")
+        yield ChatStreamChunk(content="x", finish_reason="stop")
 
     async def list_models(self) -> list[ModelInfo]:
         return [
@@ -70,9 +56,6 @@ class AliasCopilotMock(BaseProvider):
             )
         ]
 
-    def model_aliases(self):
-        return {ALIAS: TARGET}
-
 
 def _make_router(provider: BaseProvider) -> Router:
     """Build a Router (via ``__new__``) wired to a single provider, no I/O."""
@@ -83,16 +66,15 @@ def _make_router(provider: BaseProvider) -> Router:
     router._priorities_cache = TTLCache(CACHE_TTL_SECONDS)
     router._fuzzy_cache = {}
     router._providers_ttl = TTLCache(CACHE_TTL_SECONDS)
-    router._model_aliases = None
+    router._model_aliases = default_model_aliases()
     router._priorities_cache.set(PrioritiesConfig(priorities=[]))
     router._providers_ttl.set(True)
     return router
 
 
-def test_copilot_provider_declares_guardian_alias() -> None:
-    # The declaration lives with the provider that owns the target model.
-    assert CopilotProvider().model_aliases()[ALIAS] == TARGET
-    assert COPILOT_MODEL_ALIASES[ALIAS] == TARGET
+def test_context_declares_guardian_alias() -> None:
+    assert ALIAS not in CopilotProvider().model_aliases()
+    assert default_model_aliases()[ALIAS] == f"github-copilot/{TARGET}"
 
 
 @pytest.mark.asyncio
@@ -160,8 +142,8 @@ async def test_generation_resolver_rewrites_model_to_target() -> None:
     assert resolution.primary.model == ModelRef("github-copilot", TARGET)
 
 
-def test_copilot_provider_declares_antigravity_safety_rater_alias() -> None:
+def test_context_declares_antigravity_safety_rater_alias() -> None:
     # Antigravity rates each pending tool call with this model; GHC lacks it.
     rater = "gemini-3.1-flash-lite-preview"
-    assert CopilotProvider().model_aliases()[rater] == "gemini-4-neon"
-    assert COPILOT_MODEL_ALIASES[rater] == "gemini-4-neon"
+    assert rater not in CopilotProvider().model_aliases()
+    assert default_model_aliases()[rater] == "github-copilot/gemini-4-neon"

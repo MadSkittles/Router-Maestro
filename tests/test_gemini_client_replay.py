@@ -920,11 +920,12 @@ async def test_text_turn_signature_replays_reasoning(
 
 
 @pytest.mark.asyncio
-async def test_provider_alias_serves_a_gemini_model_absent_from_the_catalog() -> None:
+@pytest.mark.parametrize("suffix", ["-preview", ""])
+async def test_context_alias_serves_gemini_model_absent_from_catalog(suffix: str) -> None:
     provider = _ScriptedProvider(WireProtocol.OPENAI_CHAT)
     provider.turns = _TEXT_TURNS[WireProtocol.OPENAI_CHAT]
-    provider.model_aliases = lambda: {"gemini-3.1-flash-lite-preview": _MODEL}  # type: ignore[method-assign]
     router = _router(provider)
+    router._model_aliases = {"gemini-3.1-flash-lite-preview": _PUBLIC_MODEL}
     pipeline = build_generation_pipeline(
         router,
         ReasoningCapsuleCodec(_CAPSULE_KEY),
@@ -937,7 +938,7 @@ async def test_provider_alias_serves_a_gemini_model_absent_from_the_catalog() ->
             },
         },
         path="/api/gemini/v1beta/models/test:streamGenerateContent",
-        model="gemini-3.1-flash-lite-preview",
+        model=f"gemini-3.1-flash-lite{suffix}",
         stream=True,
     )
 

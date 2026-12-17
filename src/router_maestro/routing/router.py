@@ -13,6 +13,8 @@ from router_maestro.config import (
     load_priorities_config,
     load_providers_config,
 )
+from router_maestro.config.contexts import default_model_aliases
+from router_maestro.config.repository import ModelAliasRepository
 from router_maestro.providers import (
     BaseProvider,
     ChatRequest,
@@ -39,6 +41,7 @@ from router_maestro.routing.capabilities import (
     Operation,
     RequestFeatures,
 )
+from router_maestro.routing.model_aliases import resolve_model_alias, validate_model_aliases
 from router_maestro.routing.model_ref import ModelRef
 from router_maestro.routing.route_plan import (
     NoCompatibleRouteError,
@@ -54,6 +57,7 @@ from router_maestro.utils.cache import TTLCache
 from router_maestro.utils.model_match import (
     AmbiguousModelMatchError,
     fuzzy_match_model,
+    normalize_model_id,
 )
 from router_maestro.utils.model_sort import sort_models
 
@@ -324,13 +328,17 @@ class RouterOwner[RouterT]:
             await self._state_lock.acquire()
             try:
                 generation_snapshot = build_snapshot
+                previous = self._active
                 if before_swap is not None:
+                    if previous is not None:
+                        freeze = getattr(previous.router, "_ensure_alias_map", None)
+                        if callable(freeze):
+                            freeze()
                     committed_snapshot = before_swap()
                     if inspect.isawaitable(committed_snapshot):
                         raise TypeError("before_swap callback must be synchronous")
                     if committed_snapshot is not None:
                         generation_snapshot = committed_snapshot
-                previous = self._active
                 generation = self._new_generation(router, generation_snapshot)
                 self._active = generation
                 installed = True
@@ -514,8 +522,8 @@ class Router:
         self._priorities_cache: TTLCache[PrioritiesConfig] = TTLCache(CACHE_TTL_SECONDS)
         # Fuzzy match result cache: raw_query -> resolved_cache_key (or None)
         self._fuzzy_cache: dict[str, str | None] = {}
-        # Provider-declared internal alias map: casefolded alias -> qualified id.
-        # Built lazily from provider.model_aliases(); static, no auth/catalog dep.
+        # Load once per generation, after any pending context edit is committed.
+        self.alias_repository = ModelAliasRepository()
         self._model_aliases: dict[str, str] | None = None
         # Providers config cache
         self._providers_ttl: TTLCache[bool] = TTLCache(CACHE_TTL_SECONDS)
@@ -809,6 +817,10 @@ class Router:
     async def get_model_info(self, model_id: str) -> ModelInfo | None:
         """Get ModelInfo for a model, or None if not found."""
         await self._ensure_models_cache()
+        try:
+            model_id = self._normalize_model_alias(model_id)
+        except ProviderError:
+            return None
         entry = self._models_cache.get(model_id)
         if entry and (
             not self._is_explicit_model_id(model_id)
@@ -838,17 +850,19 @@ class Router:
         return None
 
     def _ensure_alias_map(self) -> dict[str, str]:
-        """Build (once) the provider-declared internal alias map.
-
-        Maps a casefolded synthetic alias to a fully-qualified ``provider/model``
-        id. Derived purely from ``provider.model_aliases()`` declarations, so it
-        needs neither authentication nor a fresh catalog. Invalidated (set to
-        ``None``) whenever providers reload.
-        """
+        """Snapshot the deployment context, keeping external plugin defaults compatible."""
         cached = getattr(self, "_model_aliases", None)
         if cached is not None:
             return cached
-        aliases: dict[str, str] = {}
+        repo = getattr(self, "alias_repository", None)
+        try:
+            aliases = (
+                dict(repo.read().model_aliases) if repo is not None else default_model_aliases()
+            )
+        except (OSError, ValueError):
+            logger.warning("Cannot read this context's model aliases. Using the provider catalog.")
+            aliases = {}
+        existing_identities = {normalize_model_id(key) for key in aliases}
         for provider_name, provider in getattr(self, "providers", {}).items():
             for alias, target in provider.model_aliases().items():
                 try:
@@ -860,17 +874,43 @@ class Router:
                         alias,
                     )
                     continue
-                aliases.setdefault(alias.casefold(), qualified)
+                identity = normalize_model_id(alias)
+                if identity not in existing_identities:
+                    aliases[alias.casefold()] = qualified
+                    existing_identities.add(identity)
         self._model_aliases = aliases
         return aliases
 
-    def _normalize_model_alias(self, model_id: str) -> str:
-        """Resolve a provider-declared internal alias to its qualified target id.
+    async def validate_aliases(self, aliases: dict[str, str], previous: dict[str, str]) -> None:
+        """Require live catalog targets for edits, allowing removals while offline."""
+        # A lease may still be reading its request body when the new generation
+        # is installed. Freeze this generation's mappings before the write.
+        self._ensure_alias_map()
+        if any(previous.get(key) != target for key, target in aliases.items()):
+            await self._ensure_models_cache()
+        validate_model_aliases(aliases, previous, self._models_cache)
 
-        Idempotent: a real (unaliased) id maps to itself, so this is safe to call
-        at every routing entry point regardless of prior normalization.
-        """
-        return self._ensure_alias_map().get(model_id.casefold(), model_id)
+    def _normalize_model_alias(self, model_id: str) -> str:
+        """Resolve only to a concrete catalog entry, never fuzzy-match the target."""
+        try:
+            target = resolve_model_alias(model_id, self._ensure_alias_map(), self._models_cache)
+        except AmbiguousModelMatchError as error:
+            raise ProviderError(
+                f"Model alias '{model_id}' is ambiguous; use provider/model",
+                status_code=400,
+                kind=ProviderFailureKind.CLIENT_REQUEST,
+                cause=error,
+            ) from error
+        if target is None:
+            return model_id
+        entry = self._models_cache.get(target)
+        if not entry or not self._is_qualified_cache_entry(target, entry) or entry[1].virtual:
+            raise ProviderError(
+                f"Target for model alias '{model_id}' is unavailable",
+                status_code=404,
+                kind=ProviderFailureKind.CLIENT_REQUEST,
+            )
+        return target
 
     async def _resolve_provider(self, model_id: str) -> tuple[str, str, BaseProvider]:
         """Resolve model_id to provider.
@@ -884,9 +924,6 @@ class Router:
         Raises:
             ProviderError: If model not found or no models available
         """
-        # Normalize provider-declared internal aliases (e.g. codex-auto-review)
-        # to their real qualified target before any resolution runs.
-        model_id = self._normalize_model_alias(model_id)
         # Check for auto-routing
         if model_id == AUTO_ROUTE_MODEL:
             result = await self._get_auto_route_model()
@@ -1153,8 +1190,6 @@ class Router:
                 cause=error,
             ) from error
         await self._ensure_models_cache()
-        # Normalize provider-declared internal aliases (e.g. codex-auto-review)
-        # to their real qualified target so resolution flows the explicit path.
         model_id = self._normalize_model_alias(model_id)
         features = features or RequestFeatures()
         explicit = self._is_explicit_model_id(model_id)
@@ -1683,6 +1718,7 @@ class Router:
             Tuple of (provider_name, actual_model_id, provider) or None
         """
         await self._ensure_models_cache()
+        model_id = self._normalize_model_alias(model_id)
 
         # If model_id includes provider prefix (e.g., "github-copilot/gpt-4o")
         if self._is_explicit_model_id(model_id):
@@ -2238,4 +2274,5 @@ class Router:
         self._models_cache_ttl.clear()
         self._priorities_cache.clear()
         self._providers_ttl.clear()
+        self._model_aliases = None
         logger.debug("All caches invalidated")

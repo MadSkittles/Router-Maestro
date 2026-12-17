@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from rapidfuzz import fuzz, process
 
 from router_maestro.providers.base import ModelInfo
@@ -18,7 +20,7 @@ class AmbiguousModelMatchError(ValueError):
 
 def normalize_model_identity(model_id: str) -> str:
     """Normalize spelling while preserving a concrete date/version identity."""
-    result = model_id.lower()
+    result = model_id.casefold()
     result = result.replace(" ", "-")
     return result.replace(".", "-")
 
@@ -115,10 +117,15 @@ def fuzzy_match_model(
     if normalized_query in candidates:
         return _select_best(candidates[normalized_query])
 
-    # Use rapidfuzz to find matches
+    best = match_model_family(normalized_query, candidates)
+    return _select_best(candidates[best]) if best is not None else None
+
+
+def match_model_family(query: str, candidates: Iterable[str]) -> str | None:
+    """Match a normalized family without picking randomly between near ties."""
     matches = process.extract(
-        normalized_query,
-        list(candidates.keys()),
+        query,
+        list(candidates),
         scorer=fuzz.WRatio,
         limit=5,
         score_cutoff=MIN_MATCH_SCORE,
@@ -142,9 +149,7 @@ def fuzzy_match_model(
             f"Model alias '{query}' matches multiple model families; use provider/model"
         )
 
-    # Score is authoritative across families. Date/version only breaks ties among
-    # concrete catalog entries that normalize to the winning family.
-    return _select_best(candidates[top_normalized])
+    return top_normalized
 
 
 def _select_best(hits: list[tuple[str, str, ModelInfo]]) -> str:

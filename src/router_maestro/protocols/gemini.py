@@ -11,7 +11,7 @@ import base64
 import json
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from router_maestro.protocols._wire import (
@@ -328,11 +328,11 @@ def _has_field(value: object, field: str) -> bool:
 
 
 def _unwrap_reasoning_capsule(signature: str) -> str:
-    """Unwrap only RM's Base64 carriers, preserving native signatures and legacy input."""
-    if is_reasoning_capsule_carrier(signature):
+    """Unwrap Base64 carriers for RM capsules and documented placeholders."""
+    if is_reasoning_capsule_carrier(signature) or signature in _GEMINI_PLACEHOLDER_SIGNATURES:
         return signature
     # proto3 JSON bytes may be re-serialized without padding or with MIME line
-    # breaks; capsule bytes are ASCII, so their URL-safe and standard forms match.
+    # breaks; capsule and placeholder bytes are ASCII, so URL-safe and standard forms match.
     compact = "".join(signature.split())
     try:
         decoded = base64.b64decode(compact + "=" * (-len(compact) % 4), validate=True).decode(
@@ -340,7 +340,9 @@ def _unwrap_reasoning_capsule(signature: str) -> str:
         )
     except ValueError:
         return signature
-    return decoded if is_reasoning_capsule_carrier(decoded) else signature
+    if is_reasoning_capsule_carrier(decoded) or decoded in _GEMINI_PLACEHOLDER_SIGNATURES:
+        return decoded
+    return signature
 
 
 def _thought_signatures(contents: object) -> tuple[str, ...]:
@@ -359,8 +361,10 @@ def _thought_signatures(contents: object) -> tuple[str, ...]:
             continue
         for part in parts:
             signature = part.get("thoughtSignature") if isinstance(part, Mapping) else None
-            if isinstance(signature, str) and signature not in _GEMINI_PLACEHOLDER_SIGNATURES:
-                signatures.append(_unwrap_reasoning_capsule(signature))
+            if isinstance(signature, str):
+                unwrapped = _unwrap_reasoning_capsule(signature)
+                if unwrapped not in _GEMINI_PLACEHOLDER_SIGNATURES:
+                    signatures.append(unwrapped)
     return tuple(signatures)
 
 
@@ -1328,6 +1332,44 @@ def _normalize_model_turn(message: SemanticMessage) -> SemanticMessage:
     return SemanticMessage(role=message.role, content=tuple(meaningful or parts))
 
 
+def history_for_model(request: SemanticRequest, model: str) -> SemanticRequest:
+    """Keep visible history and only the selected model's Chat reasoning.
+
+    A signature can arrive on a later chunk than its thought text, or on
+    a function call. Filter the reassembled turn so unsigned fragments of
+    the discarded thought cannot become plain reasoning_content.
+    """
+    history = []
+    for item in request.input:
+        if not isinstance(item, SemanticMessage) or item.role is not MessageRole.ASSISTANT:
+            history.append(item)
+            continue
+        if not any(
+            isinstance(part, ReasoningSummary)
+            and part.opaque_state is not None
+            and part.opaque_state.origin_protocol is WireProtocol.OPENAI_CHAT
+            and part.opaque_state.origin_model != model
+            for part in item.content
+        ):
+            history.append(item)
+            continue
+        visible = tuple(
+            part
+            for part in item.content
+            if not isinstance(part, ReasoningSummary)
+            or (
+                part.opaque_state is not None
+                and (
+                    part.opaque_state.origin_protocol is not WireProtocol.OPENAI_CHAT
+                    or part.opaque_state.origin_model == model
+                )
+            )
+        )
+        if visible:
+            history.append(replace(item, content=visible))
+    return replace(request, input=tuple(history))
+
+
 def _part_payload_fields(part: Mapping[str, Any]) -> list[str]:
     return [
         name
@@ -1345,9 +1387,11 @@ def _opaque_state(
     decode_opaque_state: OpaqueStateDecodeHook | None,
     parameter: str,
 ) -> OpaqueState | None:
-    if signature is None or signature in _GEMINI_PLACEHOLDER_SIGNATURES:
+    if signature is None:
         return None
     signature = _unwrap_reasoning_capsule(signature)
+    if signature in _GEMINI_PLACEHOLDER_SIGNATURES:
+        return None
     if is_reasoning_capsule_carrier(signature):
         if decode_opaque_state is None:
             decode_reject(
