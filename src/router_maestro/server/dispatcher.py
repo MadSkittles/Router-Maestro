@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -37,7 +37,7 @@ from router_maestro.routing.auto_router import (
     eligible_auto_tasks,
     parse_classifier_result,
 )
-from router_maestro.routing.capabilities import Operation
+from router_maestro.routing.capabilities import Operation, model_supports_manifest
 from router_maestro.routing.generation_plan import (
     GenerationCandidate,
     GenerationRoutePlan,
@@ -422,6 +422,15 @@ class _CapsuleAffinity:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _Continuation:
+    """Pin execution and recheck only state that can be replayed on this turn."""
+
+    affinity: _CapsuleAffinity | None = None
+    capsules: tuple[str, ...] = field(default=(), repr=False)
+    model_switch: bool = False
+
+
 @dataclass(slots=True)
 class _FailureState:
     first_context_overflow: ProviderError | None = None
@@ -555,10 +564,9 @@ class GenerationDispatcher:
     async def dispatch(self, router: Router, envelope: RequestEnvelope) -> DispatchResult:
         context = get_current_request_context()
         usage = context.start_usage(envelope.protocol.value, stream=False) if context else None
-        capsule_affinity = self._capsule_affinity(envelope)
-        route = await self._plan_generation_route(router, envelope, capsule_affinity)
+        route, continuation = await self._prepare_dispatch(router, envelope)
         return await self._dispatch_route(
-            router, envelope, route, capsule_affinity=capsule_affinity, usage=usage
+            router, envelope, route, continuation=continuation, usage=usage
         )
 
     async def _dispatch_route(
@@ -567,18 +575,11 @@ class GenerationDispatcher:
         envelope: RequestEnvelope,
         route: GenerationRoutePlan,
         *,
-        capsule_affinity: _CapsuleAffinity | None = None,
+        continuation: _Continuation = _Continuation(),
         usage: RequestUsage | None = None,
     ) -> DispatchResult:
         """Execute an already planned non-streaming route."""
-        previous_response_affinity = self._previous_response_affinity(envelope, route)
-        if (
-            capsule_affinity is not None
-            and previous_response_affinity is not None
-            and capsule_affinity != previous_response_affinity
-        ):
-            raise self._invalid_reasoning_capsule()
-        continuation_affinity = capsule_affinity or previous_response_affinity
+        continuation_affinity = continuation.affinity
         failures = _FailureState()
         eligible_transport_seen = False
         context_fallback_started = False
@@ -614,8 +615,8 @@ class GenerationDispatcher:
                     )
                     continue
                 try:
-                    payload = await self._payload(envelope, transport)
-                    self._verify_capsules_for_execution(envelope, transport)
+                    payload = await self._payload(envelope, transport, continuation)
+                    self._verify_capsules_for_execution(continuation.capsules, transport)
                     if usage is not None:
                         usage.attempt(transport.model, transport.target_protocol.value)
                     value = await self._execution.execute(
@@ -717,16 +718,8 @@ class GenerationDispatcher:
     ) -> OpenedDispatchStream:
         context = get_current_request_context()
         usage = context.start_usage(envelope.protocol.value, stream=True) if context else None
-        capsule_affinity = self._capsule_affinity(envelope)
-        route = await self._plan_generation_route(router, envelope, capsule_affinity)
-        previous_response_affinity = self._previous_response_affinity(envelope, route)
-        if (
-            capsule_affinity is not None
-            and previous_response_affinity is not None
-            and capsule_affinity != previous_response_affinity
-        ):
-            raise self._invalid_reasoning_capsule()
-        continuation_affinity = capsule_affinity or previous_response_affinity
+        route, continuation = await self._prepare_dispatch(router, envelope)
+        continuation_affinity = continuation.affinity
         failures = _FailureState()
         eligible_transport_seen = False
         context_fallback_started = False
@@ -765,8 +758,8 @@ class GenerationDispatcher:
                     )
                     continue
                 try:
-                    payload = await self._payload(envelope, transport)
-                    self._verify_capsules_for_execution(envelope, transport)
+                    payload = await self._payload(envelope, transport, continuation)
+                    self._verify_capsules_for_execution(continuation.capsules, transport)
                     if usage is not None:
                         usage.attempt(transport.model, transport.target_protocol.value)
                     iterator = await self._execution.open_stream(
@@ -952,26 +945,71 @@ class GenerationDispatcher:
             return DispatchAttemptOutcome.UNSUPPORTED
         return DispatchAttemptOutcome.FAILED
 
-    def _capsule_affinity(self, envelope: RequestEnvelope) -> _CapsuleAffinity | None:
+    async def _prepare_dispatch(
+        self, router: Router, envelope: RequestEnvelope
+    ) -> tuple[GenerationRoutePlan, _Continuation]:
+        """Authenticate the entire history before resolving the requested model."""
         capsules = envelope.manifest.reasoning_capsules
         if not capsules:
-            return None
+            route = await self._plan_generation_route(router, envelope, None)
+            return route, _Continuation(self._previous_response_affinity(envelope, route))
+
         codec = self._reasoning_capsule_codec
         if codec is None:
             raise self._invalid_reasoning_capsule()
-
         try:
-            affinities = tuple(
+            origins = tuple(
                 _CapsuleAffinity.from_payload(codec.unseal_for_routing(capsule))
                 for capsule in capsules
             )
         except ReasoningCapsuleError:
             raise self._invalid_reasoning_capsule() from None
 
-        affinity = affinities[0]
-        if any(candidate != affinity for candidate in affinities[1:]):
+        from router_maestro.routing.router import AUTO_ROUTE_MODEL
+
+        origin = origins[0]
+        gemini = (
+            envelope.protocol is WireProtocol.GEMINI
+            and envelope.model
+            not in {AUTO_ROUTE_MODEL, f"{AUTO_ROUTE_MODEL}{_AUTO_CONTEXT_1M_SUFFIX}"}
+            and all(
+                item.provider == origin.provider
+                and item.transport == origin.transport
+                and item.model.startswith("gemini-")
+                for item in origins
+            )
+        )
+        if not gemini and any(item != origin for item in origins):
             raise self._invalid_reasoning_capsule()
-        return affinity
+
+        route = await self._plan_generation_route(router, envelope, origin)
+        previous = self._previous_response_affinity(envelope, route)
+        if previous is not None and previous != origin:
+            raise self._invalid_reasoning_capsule()
+
+        target = route.primary.model
+        if gemini and any(item.model != target.upstream_id for item in origins):
+            # Antigravity replays past model turns after /model. Never apply
+            # this exception to a fallback, another provider or a different binding.
+            if (
+                target.provider != origin.provider
+                or not target.upstream_id.startswith("gemini-")
+                or not any(
+                    binding.id == origin.transport
+                    and binding.protocol is WireProtocol.OPENAI_CHAT
+                    and binding.runtime_options.allow_reasoning_opaque
+                    for binding in route.primary.provider.bindings()
+                )
+            ):
+                raise self._invalid_reasoning_capsule()
+            replay = tuple(
+                capsule
+                for capsule, item in zip(capsules, origins, strict=True)
+                if item.model == target.upstream_id
+            )
+            affinity = replace(origin, model=target.upstream_id)
+            return route, _Continuation(affinity, replay, model_switch=True)
+        return route, _Continuation(origin, capsules)
 
     async def _plan_generation_route(
         self,
@@ -996,7 +1034,33 @@ class GenerationDispatcher:
         try:
             if requested_model == AUTO_ROUTE_MODEL:
                 return await self._plan_auto_route(router, envelope)
-            return await plan_generation_route(router, requested_model, envelope.manifest)
+            route = await plan_generation_route(router, requested_model, envelope.manifest)
+            if (
+                capsule_affinity is not None
+                and not route.explicit
+                and route.primary.model.provider != capsule_affinity.provider
+            ):
+                pinned_key = ModelRef(
+                    capsule_affinity.provider,
+                    route.primary.model.upstream_id,
+                ).qualified_id
+                entry = router._models_cache.get(pinned_key)
+                provider = router.providers.get(capsule_affinity.provider)
+                if (
+                    entry is not None
+                    and router._is_qualified_cache_entry(pinned_key, entry)
+                    and provider is not None
+                    and provider.is_authenticated()
+                    and (
+                        envelope.manifest is None
+                        or model_supports_manifest(
+                            entry[1].feature_capabilities,
+                            envelope.manifest,
+                        )
+                    )
+                ):
+                    route = await plan_generation_route(router, pinned_key, envelope.manifest)
+            return route
         except ProviderError:
             if pinned_auto_route:
                 raise self._invalid_reasoning_capsule() from None
@@ -1183,14 +1247,13 @@ class GenerationDispatcher:
 
     def _verify_capsules_for_execution(
         self,
-        envelope: RequestEnvelope,
+        capsules: tuple[str, ...],
         transport: TransportPlan,
     ) -> None:
-        capsules = envelope.manifest.reasoning_capsules
         if not capsules:
             return
         codec = self._reasoning_capsule_codec
-        if codec is None:  # pragma: no cover - _capsule_affinity fails first
+        if codec is None:  # pragma: no cover - _prepare_dispatch fails first
             raise self._invalid_reasoning_capsule()
 
         try:
@@ -1269,6 +1332,7 @@ class GenerationDispatcher:
         self,
         envelope: RequestEnvelope,
         transport: TransportPlan,
+        continuation: _Continuation,
     ) -> Mapping[str, Any]:
         if transport.conversion_mode is ConversionMode.IDENTITY:
             # First-party raw dialects obey the copy-on-write contract. Legacy
@@ -1289,6 +1353,10 @@ class GenerationDispatcher:
             return payload
         runtime = self._runtime(transport.target_protocol, transport)
         semantic_request = await envelope.semantic_ir()
+        if continuation.model_switch:
+            from router_maestro.protocols.gemini import history_for_model
+
+            semantic_request = history_for_model(semantic_request, transport.model.upstream_id)
         attempt_request = replace(
             semantic_request,
             model=transport.model.upstream_id,

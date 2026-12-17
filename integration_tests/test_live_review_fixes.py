@@ -14,6 +14,7 @@ real GitHub Copilot backend:
 from __future__ import annotations
 
 import httpx
+import pytest
 
 from integration_tests.conftest import (
     _post_compat_probe_with_marked_400_retry,
@@ -33,10 +34,11 @@ from integration_tests.conftest import (
     openai_responses_payload,
     parse_sse_events,
 )
-from router_maestro.providers.copilot import COPILOT_MODEL_ALIASES
+from router_maestro.config.paths import get_config_dir
+from router_maestro.config.repository import ModelAliasRepository
+from router_maestro.utils.model_match import normalize_model_id
 
 CODEX_AUTO_REVIEW_ALIAS = "codex-auto-review"
-CODEX_AUTO_REVIEW_TARGET = COPILOT_MODEL_ALIASES[CODEX_AUTO_REVIEW_ALIAS]
 
 
 def test_anthropic_tool_choice_any_forces_tool(client: httpx.Client, tool_model: str):
@@ -147,17 +149,18 @@ def test_wrong_api_key_is_rejected(
 
 
 def test_codex_auto_review_alias_routes_to_real_model(client: httpx.Client):
-    """Codex's ``codex-auto-review`` guardian model must route to a real GHC model.
-
-    OpenAI Codex's Auto-review (guardian) mode issues a Responses request with
-    ``model="codex-auto-review"``, a synthetic id that exists only on the
-    ChatGPT/Codex subscription backend — not in GHC's catalog. Before the alias
-    fix this 404'd at routing and Codex's approval failed. The Copilot provider
-    now aliases it per ``COPILOT_MODEL_ALIASES``; this asserts the live request succeeds
-    (200, not 404) and that the response echoes the *resolved* target model, not
-    the synthetic alias — i.e. the alias actually normalized to a real model
-    rather than some unrelated fallback answering.
-    """
+    """Check the selected server's actual guardian mapping when configured."""
+    aliases = ModelAliasRepository(get_config_dir() / "contexts.json").read().model_aliases
+    target = next(
+        (
+            value
+            for key, value in aliases.items()
+            if normalize_model_id(key) == CODEX_AUTO_REVIEW_ALIAS
+        ),
+        None,
+    )
+    if target is None:
+        pytest.skip("This context removed the guardian mapping")
     response = _post_compat_probe_with_marked_400_retry(
         client,
         "/api/openai/v1/responses",
@@ -171,5 +174,5 @@ def test_codex_auto_review_alias_routes_to_real_model(client: httpx.Client):
     # The public model id must reflect the resolved target, never the alias.
     returned_model = bare_model(data["model"])
     assert returned_model != CODEX_AUTO_REVIEW_ALIAS, data
-    assert returned_model == CODEX_AUTO_REVIEW_TARGET, data
+    assert returned_model == bare_model(target), data
     assert_responses_usage(data["usage"])

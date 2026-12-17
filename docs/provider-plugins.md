@@ -105,9 +105,10 @@ they should not duplicate the standard conversion matrix.
 
 None of these switches overrides exact-conversion checks, first-frame stream
 commitment, or provider/model/binding affinity for `previous_response_id` and
-opaque reasoning capsules. Inexact requests fail explicitly rather than losing
-tools, reasoning, or continuation state. Advanced model RoutePlans remain
-independent of translation and plugin registration.
+opaque reasoning capsules. On a [Gemini model switch](api-translation.md#reasoning-continuation-capsules)
+the dispatcher discards incompatible reasoning before encoding the new
+request. Every replayed capsule retains its original affinity. Advanced
+model RoutePlans remain independent of translation and plugin registration.
 
 ## Resource endpoints
 

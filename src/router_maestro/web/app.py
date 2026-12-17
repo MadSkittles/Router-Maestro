@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from router_maestro import __version__
+from router_maestro.config.contexts import ModelAliases
 from router_maestro.web.service import (
     PortalAutoConfigRequest,
     PortalConfigRequest,
@@ -125,6 +126,14 @@ def create_portal_app(service: PortalService | None = None) -> FastAPI:
             context_name,
             force_refresh=refresh,
         )
+
+    @app.get("/api/contexts/{context_name}/model-aliases", response_model=ModelAliases)
+    async def model_aliases(context_name: str) -> ModelAliases:
+        return await app.state.portal_service.model_aliases(context_name)
+
+    @app.put("/api/contexts/{context_name}/model-aliases", response_model=ModelAliases)
+    async def update_model_aliases(context_name: str, request: ModelAliases) -> ModelAliases:
+        return await app.state.portal_service.model_aliases(context_name, request)
 
     @app.get("/api/contexts/{context_name}/auto")
     async def auto_config(context_name: str) -> dict:

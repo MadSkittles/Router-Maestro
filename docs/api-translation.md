@@ -155,6 +155,15 @@ is the narrow exception: its provider-private `reasoning_opaque` field is
 captured only on a cross-protocol attempt, sealed into a capsule, and replayed
 only to the exact Copilot provider/model/Chat binding that produced it.
 
+When a Gemini client switches between `gemini-*` models on the same
+opaque-reasoning Chat binding, the dispatcher authenticates every capsule
+before routing. It keeps visible text, tool calls and results, removes
+other models' reasoning from the translated history and rechecks any state
+belonging to the selected model. This also works after several model switches
+and through aliases. Auto routing, provider changes, transport changes and
+other ingress protocols retain strict continuation affinity. A corrupted
+capsule fails even if its model is no longer selected.
+
 Capsules and `previous_response_id` establish provider/model/transport
 affinity. Unknown keys, tampering, version errors, or provenance mismatch fail
 closed before provider I/O. Keys, capsule plaintext, and restored provider state

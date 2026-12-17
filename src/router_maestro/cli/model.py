@@ -9,10 +9,11 @@ from rich.prompt import Confirm
 from rich.table import Table
 from rich.text import Text
 
-from router_maestro.cli.client import ServerNotRunningError, get_admin_client
+from router_maestro.cli.client import AdminClientError, ServerNotRunningError, get_admin_client
 from router_maestro.cli.client_configs.prompts import select_dropdown, supports_dropdowns
 from router_maestro.config import AutoCapabilityPolicy, AutoMode, AutoTaskType
 from router_maestro.routing.model_ref import qualify_model_id
+from router_maestro.utils.model_match import normalize_model_id
 
 app = typer.Typer(no_args_is_help=True)
 console = Console()
@@ -305,6 +306,86 @@ def refresh_models() -> None:
             raise typer.Exit(1)
     except Exception as e:
         _handle_server_error(e)
+
+
+alias_app = typer.Typer(no_args_is_help=True, help="Manage model aliases on the active context")
+app.add_typer(alias_app, name="alias")
+
+
+@alias_app.command(name="list")
+def alias_list() -> None:
+    """Show all client IDs and their provider-qualified targets."""
+    client = get_admin_client()
+    try:
+        snapshot = asyncio.run(client.model_aliases())
+    except AdminClientError as error:
+        console.print(Text(str(error), style="red"))
+        raise typer.Exit(1) from error
+    if not snapshot.model_aliases:
+        console.print("No model aliases configured.")
+        return
+    table = Table(title="Model Aliases")
+    table.add_column("Client model ID", style="cyan")
+    table.add_column("Target", style="green")
+    for alias, target in sorted(snapshot.model_aliases.items()):
+        table.add_row(Text(alias), Text(target))
+    console.print(table)
+
+
+def _change_alias(
+    alias: str, target: str | None = None, *, create_only: bool = False, remove: bool = False
+) -> None:
+    client = get_admin_client()
+    try:
+        snapshot = asyncio.run(client.model_aliases())
+        mappings = snapshot.model_aliases
+        identity = normalize_model_id(alias)
+        key = next((name for name in mappings if normalize_model_id(name) == identity), None)
+        if create_only and key is not None:
+            raise ValueError("This alias already exists. Use 'model alias set' to update it.")
+        if remove:
+            if key is None:
+                raise ValueError(f"Unknown model alias {alias!r}")
+            del mappings[key]
+            message = f"Removed model alias {key}"
+        else:
+            if target is None:
+                target = _select_catalog_model(
+                    asyncio.run(client.list_models()),
+                    "Target model",
+                    default=mappings.get(key or alias),
+                )
+            mappings[key or alias] = target
+            message = f"{key or alias} → {target}"
+        asyncio.run(client.model_aliases(snapshot))
+        console.print(Text(message, style="green"))
+    except (AdminClientError, ValueError) as error:
+        console.print(Text(str(error), style="red"))
+        raise typer.Exit(1) from error
+
+
+@alias_app.command(name="add")
+def alias_add(
+    alias: str,
+    target: Annotated[str | None, typer.Argument(help="Target provider/model")] = None,
+) -> None:
+    """Add a new ID. Omit the provider/model target to choose from the catalog."""
+    _change_alias(alias, target, create_only=True)
+
+
+@alias_app.command(name="set")
+def alias_set(
+    alias: str,
+    target: Annotated[str | None, typer.Argument(help="Target provider/model")] = None,
+) -> None:
+    """Create or update an ID. Omit the provider/model target to choose interactively."""
+    _change_alias(alias, target)
+
+
+@alias_app.command(name="remove")
+def alias_remove(alias: str) -> None:
+    """Remove one mapping, including an initial default."""
+    _change_alias(alias, remove=True)
 
 
 # Priority subcommand group

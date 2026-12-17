@@ -8,6 +8,7 @@ import httpx
 
 from router_maestro.auth.discovery import ProviderAuthDefinition
 from router_maestro.config import load_contexts_config
+from router_maestro.config.contexts import ModelAliases
 
 
 class AdminClientError(Exception):
@@ -32,6 +33,59 @@ class AdminConfigConflictError(AdminClientError):
     def __init__(self, current_revision: str | None) -> None:
         self.current_revision = current_revision
         super().__init__("Runtime configuration changed; refresh and retry")
+
+
+class ModelAliasError(AdminClientError):
+    """Actionable error shared by the CLI and loopback portal."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        self.status_code = status_code
+        super().__init__(message)
+
+
+def _response_detail(response: httpx.Response) -> str | None:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return detail if isinstance(detail, str) and detail else None
+
+
+async def request_model_aliases(
+    client: httpx.AsyncClient,
+    endpoint: str,
+    headers: dict[str, str],
+    update: ModelAliases | None = None,
+) -> ModelAliases:
+    """Read or atomically replace the selected server's mapping snapshot."""
+    url = f"{endpoint.rstrip('/')}/api/admin/model-aliases"
+    try:
+        if update is None:
+            response = await client.get(url, headers=headers)
+        else:
+            response = await client.put(url, headers=headers, json=update.model_dump(mode="json"))
+        if response.status_code == 404:
+            raise ModelAliasError(404, "This server needs an update to manage model aliases.")
+        if response.status_code in (401, 403):
+            raise ModelAliasError(
+                response.status_code,
+                _response_detail(response) or "Authentication failed for this server.",
+            )
+        if response.status_code in (409, 422, 503):
+            default_message = (
+                "Model catalog unavailable. Refresh and retry."
+                if response.status_code == 503
+                else "Invalid model alias configuration."
+            )
+            raise ModelAliasError(
+                response.status_code,
+                _response_detail(response) or default_message,
+            )
+        response.raise_for_status()
+        return ModelAliases.model_validate_json(response.content)
+    except (httpx.HTTPError, ValueError) as error:
+        raise ModelAliasError(502, "Could not load or save this server's model aliases.") from error
 
 
 class AdminClient:
@@ -219,6 +273,18 @@ class AdminClient:
         except httpx.HTTPError as e:
             self._handle_connection_error(e)
             return False
+
+    async def model_aliases(self, update: ModelAliases | None = None) -> ModelAliases:
+        """Read or update the mapping table of this server."""
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                return await request_model_aliases(
+                    client, self.endpoint, self._get_headers(), update
+                )
+        except ModelAliasError as error:
+            if isinstance(error.__cause__, httpx.ConnectError):
+                raise ServerNotRunningError(self.endpoint) from error.__cause__
+            raise
 
     async def get_priorities(self) -> dict:
         """Get priority configuration.

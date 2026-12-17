@@ -121,6 +121,79 @@ upstream model and is not used by Router-Maestro's server-side Auto routing.
 Codex obtains window metadata through its generated model catalog; it does not
 need `[1m]` in the model ID.
 
+## Model aliases
+
+Use an alias when a client sends an ID that the selected deployment does not
+serve directly. Each alias resolves to one concrete `provider/model`. The
+resolved model supplies its capabilities, context limits and reasoning tiers.
+The normal fallback policy still applies. The public model catalog lists
+the actual models and Auto. Use the alias editor or `model alias list` to see mappings.
+
+```bash
+router-maestro context current
+router-maestro model alias list
+router-maestro model alias add my-assistant github-copilot/gemini-4-neon
+router-maestro model alias set my-assistant github-copilot/gemini-4-carbon
+router-maestro model alias remove my-assistant
+```
+
+Omit the target on `add` or `set` to choose a model from the catalog.
+`add` rejects an existing name. `set` creates or updates it. In
+`router-maestro web`, choose a context, open **Model Aliases**, edit the
+rows and select **Save Aliases**. Removing a row takes effect on save.
+Reload discards pending edits and reads the current server revision.
+
+### Scope and defaults
+
+The CLI acts on the active context. The portal acts on the context selected
+in the page. Both read and write the selected server's
+`contexts.local.model_aliases` in its own `contexts.json`. Two client contexts
+pointing to the same server share mappings. Client settings, other deployments,
+priorities and Auto profiles are unchanged. Upgrade the server and the CLI or
+portal together to use this editor.
+
+New deployments and existing contexts without `model_aliases` start with the
+[packaged defaults](../src/router_maestro/config/default_model_aliases.json).
+Once saved, the mapping replaces those defaults in full. An empty object
+keeps all mappings disabled across restarts.
+
+| Client ID | Initial target |
+| --- | --- |
+| `codex-auto-review` | `github-copilot/gpt-6-luna` |
+| `gemini-3.1-flash-lite-preview` | `github-copilot/gemini-4-neon` |
+| `deepseek-flash` | `deepseek/deepseek-flash` |
+| `deepseek-v4-pro` | `deepseek/deepseek-v4-pro` |
+| `deepseek-v4-flash` and `deepseek/deepseek-v4-flash` | `deepseek/deepseek-flash` |
+| `deepseek-v4-flash-vision-exp` and `deepseek/deepseek-v4-flash-vision-exp` | `deepseek/deepseek-flash` |
+
+The two current DeepSeek IDs pin the provider for the same model. Remove
+these pins to use the normal priority and capability rules for bare IDs.
+If only DeepSeek offers the model, those rules still select DeepSeek.
+
+### Matching and validation
+
+- Use a distinct client ID, or an exact bare upstream ID when pinning that same
+  model to one provider. Real model IDs, including bare and qualified spellings,
+  have priority over aliases redirecting to another model. New mappings cannot
+  shadow them or use reserved IDs such as `router-maestro` and `test`. If a
+  future catalog adds a matching ID, it takes precedence over an alias
+  redirecting to another model.
+- Matching ignores case and treats dots, spaces and hyphens alike. Date
+  suffixes follow the model family rules. Aliases with a provider prefix
+  stay within that provider. A configured `-preview` alias can serve the
+  unsuffixed ID when no real or exact entry claims it.
+- Remaining near matches use the catalog's confidence and ambiguity checks.
+  An ambiguous request returns HTTP 400. The target must exist under its
+  exact qualified ID. An unavailable target returns HTTP 404. You may keep
+  or remove an existing mapping while its provider is offline.
+- The generation routes use these rules. Auto slots, explicit provider
+  resources and the Decisions API retain their direct selection rules.
+
+For automation, authenticated `GET /api/admin/model-aliases` returns
+`revision` and `model_aliases`. Send both fields to `PUT` on the same path
+with the complete replacement table. A stale revision returns HTTP 409.
+Reload before reapplying the edit. Invalid mappings return HTTP 422.
+
 ## Configure a Client with the CLI
 
 Run one of the interactive wizards:
@@ -218,12 +291,9 @@ distinguishes them from Codex's bundled GPT labels. Model IDs and bundled model
 entries remain unchanged. Generated display names and descriptions also omit a
 trailing `(Internal only)` marker.
 
-Codex Auto-review (guardian) requests use the internal model ID
-`codex-auto-review`. The Copilot provider maps that ID to the bare upstream
-model ID `gpt-6-luna` (without a provider prefix). This provider-owned mapping is
-defined in `COPILOT_MODEL_ALIASES`, not a runtime configuration option; it
-does not follow the client's selected conversation model. The alias is not
-advertised in Router-Maestro's public model catalog.
+Codex Auto-review uses `codex-auto-review`. Its
+[context mapping](#model-aliases) defaults to `github-copilot/gpt-6-luna`
+independently of the selected conversation model.
 
 Current Codex versions accept the provider definition only at user scope.
 Project configuration can override `model` and the model-catalog path, but it
@@ -253,12 +323,11 @@ GEMINI_MODEL=<selected model>
 The API path still contains `v1beta` when Gemini CLI calls generation methods;
 that is the Gemini protocol version, not a Router-Maestro beta endpoint.
 
-Antigravity uses the same Gemini endpoint. Before it runs a tool call, it asks
-`gemini-3.1-flash-lite-preview` to rate the call's safety. GitHub Copilot does
-not serve that model, so the Copilot provider maps it to the bare upstream
-model ID `gemini-4-neon` through `COPILOT_MODEL_ALIASES`, like
-`codex-auto-review`. The alias is not advertised in Router-Maestro's public
-model catalog.
+Antigravity uses the same Gemini endpoint. It can request
+`gemini-3.1-flash-lite-preview` for tool safety ratings and
+`gemini-3.1-flash-lite` for conversation titles. The default preview
+[mapping](#model-aliases) handles both spellings. Add the stable ID
+separately to choose a different target for titles.
 
 ### 0.9 endpoint migration
 
@@ -324,7 +393,8 @@ Models:   deepseek-flash
 The retired `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` IDs remain
 accepted as compatibility aliases and route to `deepseek-flash`, but are not
 listed as current models. DSH appends `/chat/completions` to the Base URL.
-Router-Maestro pins these official bare IDs to its `deepseek` provider,
+The [default mappings](#model-aliases) pin the two official bare IDs to
+the `deepseek` provider. Router-Maestro
 replaces the downstream authorization header with the server-side DeepSeek
 credential, and preserves DeepSeek-specific Chat fields such as
 `reasoning_content`, `thinking`, and future extension fields. The provider
@@ -376,7 +446,7 @@ The portal can:
 - preview changes without writing;
 - back up an existing configuration before Apply;
 - refresh the Codex model catalog; and
-- configure Smart Auto or a Priority Chain.
+- configure Smart Auto or a Priority Chain and manage [model aliases](#model-aliases).
 
 The portal is deliberately local-only. It is not served by the Router-Maestro
 API server and does not expose a remote management website. **Copy Key** reads a
@@ -559,7 +629,7 @@ Router-Maestro follows XDG paths on Unix-like systems:
 
 | Path | Purpose | Contains secrets |
 | --- | --- | --- |
-| `~/.config/router-maestro/contexts.json` | Deployment endpoints and server keys | Yes |
+| `~/.config/router-maestro/contexts.json` | Deployment endpoints, server keys and model aliases | Yes |
 | `~/.config/router-maestro/providers.json` | Custom provider definitions | Usually no |
 | `~/.config/router-maestro/priorities.json` | Auto, fallback, guards, audit policy | No prompts, but operationally sensitive |
 | `~/.config/router-maestro/projects.json` | Projects explicitly added to the portal | No |

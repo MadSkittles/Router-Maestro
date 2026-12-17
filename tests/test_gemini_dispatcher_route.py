@@ -24,13 +24,14 @@ from router_maestro.providers.base import (
     ResponsesResponse,
     ResponsesStreamChunk,
 )
-from router_maestro.providers.bindings import legacy_endpoint_binding
+from router_maestro.providers.bindings import COPILOT_OPENAI_CHAT_BINDING, legacy_endpoint_binding
 from router_maestro.providers.copilot import CopilotProvider
 from router_maestro.routing.capabilities import Operation, ProviderCapabilities
 from router_maestro.routing.router import CACHE_TTL_SECONDS, Router
 from router_maestro.runtime.reasoning_capsule import (
     ReasoningCapsuleCodec,
     ReasoningCapsulePayload,
+    serialize_opaque_state,
 )
 from router_maestro.server.generation_pipeline import build_generation_pipeline
 from router_maestro.server.routes.gemini import router as gemini_router
@@ -680,3 +681,288 @@ async def test_gemini_copilot_chat_signature_and_tool_results_replay(
         assert [json.loads(message["content"]) for message in tool_messages] == [
             {"value": index} for index in reversed(range(tool_call_count))
         ]
+
+
+def _chat_signature(
+    model: str, *, provider: str = "github-copilot", binding: str = COPILOT_OPENAI_CHAT_BINDING
+) -> str:
+    capsule = ReasoningCapsuleCodec(_CAPSULE_KEY).seal(
+        ReasoningCapsulePayload(
+            provider=provider,
+            model=model,
+            transport=binding,
+            item_id="chat-reasoning-1",
+            opaque_state=serialize_opaque_state(f"private-{model}"),
+        )
+    )
+    return base64.b64encode(capsule.encode()).decode()
+
+
+@pytest.fixture()
+def gemini_chat_client(monkeypatch):
+    provider = CopilotProvider()
+    provider._cached_token = "test-token"
+    monkeypatch.setattr(provider, "ensure_token", AsyncMock())
+    monkeypatch.setattr(provider, "is_authenticated", lambda: True)
+    ids = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gpt-4o"]
+    models = [
+        ModelInfo(id=m, name=m, provider=provider.name, supported_endpoints=("/chat/completions",))
+        for m in ids
+    ]
+    monkeypatch.setattr(provider, "list_models", AsyncMock(return_value=models))
+    sent = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        header = {"id": "chatcmpl_1", "created": 1, "model": body["model"]}
+        reply = {"role": "assistant", "content": "ok"}
+        if not body["stream"]:
+            choice = {"index": 0, "message": reply, "finish_reason": "stop"}
+            return httpx.Response(
+                200, json={**header, "object": "chat.completion", "choices": [choice]}
+            )
+        frames = []
+        for delta, reason in [(reply, None), ({}, "stop")]:
+            choice = {"index": 0, "delta": delta, "finish_reason": reason}
+            frame = {**header, "object": "chat.completion.chunk", "choices": [choice]}
+            frames.append(f"data: {json.dumps(frame)}\n\n")
+        return httpx.Response(
+            200,
+            text="".join(frames) + "data: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    provider._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    router = _router(provider, model=ids[0])
+    router._model_aliases = {"work": "github-copilot/gemini-4-carbon"}
+    app = FastAPI()
+    app.state.reasoning_capsule_codec = ReasoningCapsuleCodec(_CAPSULE_KEY)
+    app.include_router(gemini_router)
+    with patch("router_maestro.server.routes.gemini.get_router", return_value=router):
+        with TestClient(app) as client:
+            yield client, sent
+            assert client.portal is not None
+            client.portal.call(provider.close)
+
+
+@pytest.mark.parametrize("method", ["generateContent", "streamGenerateContent"])
+@pytest.mark.parametrize("target", ["gemini-4-carbon", "gemini-4-hydrogen", "work"])
+def test_gemini_model_switch_preserves_conversation_and_drops_old_reasoning(
+    gemini_chat_client, method, target
+):
+    client, sent = gemini_chat_client
+    signature = _chat_signature("gemini-4-neon")
+    history = [
+        {"role": "user", "parts": [{"text": "hello"}]},
+        {"role": "model", "parts": [{"thought": True, "text": "private plan"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"text": "checking"},
+                {"thought": True, "text": "", "thoughtSignature": signature},
+                {
+                    "functionCall": {"name": "lookup", "id": "t1", "args": {"q": 4}},
+                    "thoughtSignature": signature,
+                },
+            ],
+        },
+        {
+            "role": "model",
+            "parts": [
+                {"functionResponse": {"name": "lookup", "id": "t1", "response": {"value": 42}}}
+            ],
+        },
+        {"role": "model", "parts": [{"text": "done", "thoughtSignature": signature}]},
+        {"role": "user", "parts": [{"text": "continue"}]},
+    ]
+    body = {"contents": history, "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}
+    response = client.post(f"/api/gemini/v1beta/models/{target}:{method}", json=body)
+    assert response.status_code == 200, response.text
+    assert len(sent) == 1
+    request = sent[0]
+    assert request["model"] == ("gemini-4-carbon" if target == "work" else target)
+    assert request["reasoning_effort"] == "high"
+    assert "private" not in json.dumps(request)
+    assert "reasoning_opaque" not in json.dumps(request)
+    assert "reasoning_content" not in json.dumps(request)
+    assert signature not in json.dumps(request)
+    messages = request["messages"]
+    assert [m["content"] for m in messages if m["role"] != "tool"] == [
+        "hello",
+        "checking",
+        "done",
+        "continue",
+    ]
+    assert messages[1]["tool_calls"][0]["id"] == messages[2]["tool_call_id"] == "t1"
+    assert json.loads(messages[2]["content"]) == {"value": 42}
+
+
+@pytest.mark.parametrize("target", ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"])
+def test_gemini_mixed_history_only_replays_the_selected_models_state(gemini_chat_client, target):
+    client, sent = gemini_chat_client
+    turns = []
+    for model in ["gemini-4-neon", "gemini-4-carbon"]:
+        turns.extend(
+            [
+                {"role": "user", "parts": [{"text": "hello"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "thought": True,
+                            "text": f"plan-{model}",
+                            "thoughtSignature": _chat_signature(model),
+                        },
+                        {"text": "answer"},
+                    ],
+                },
+            ]
+        )
+    turns.append({"role": "user", "parts": [{"text": "continue"}]})
+    response = client.post(
+        f"/api/gemini/v1beta/models/github-copilot/{target}:generateContent",
+        json={"contents": turns},
+    )
+    assert response.status_code == 200, response.text
+    assert len(sent) == 1
+    assert sent[0]["model"] == target
+    assistants = [m for m in sent[0]["messages"] if m["role"] == "assistant"]
+    assert len(assistants) == 2
+    for model, message in zip(("gemini-4-neon", "gemini-4-carbon"), assistants, strict=True):
+        assert message["content"] == "answer"
+        if target == model:
+            assert message["reasoning_opaque"] == f"private-{model}"
+            assert message["reasoning_text"] == f"plan-{model}"
+        else:
+            assert message == {"role": "assistant", "content": "answer"}
+
+
+@pytest.mark.parametrize("fault", ["tamper", "provider", "transport", "other-family", "auto"])
+def test_gemini_switch_cannot_relax_other_affinity_checks(gemini_chat_client, fault):
+    client, sent = gemini_chat_client
+    model = "gemini-4-neon"
+    signature = _chat_signature(model)
+    if fault == "tamper":
+        signature = base64.b64encode(base64.b64decode(signature) + b"x").decode()
+    elif fault == "provider":
+        signature = _chat_signature(model, provider="other")
+    elif fault == "transport":
+        signature = _chat_signature(model, binding="missing")
+    target = {"other-family": "gpt-4o", "auto": "router-maestro"}.get(fault, "gemini-4-carbon")
+    turns = [
+        {"role": "model", "parts": [{"text": "old", "thoughtSignature": signature}]},
+        {"role": "user", "parts": [{"text": "hello"}]},
+    ]
+    if fault == "auto":
+        turns.append(
+            {
+                "role": "model",
+                "parts": [{"text": "new", "thoughtSignature": _chat_signature("gemini-4-carbon")}],
+            }
+        )
+    response = client.post(
+        f"/api/gemini/v1beta/models/{target}:generateContent", json={"contents": turns}
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == "Invalid reasoning capsule"
+    assert sent == []
+
+
+def test_gemini_bare_switch_keeps_origin_provider_when_another_provider_shares_model_id(
+    monkeypatch,
+):
+    from router_maestro.config import FallbackConfig, FallbackStrategy, PrioritiesConfig
+
+    copilot = CopilotProvider()
+    copilot._cached_token = "test-token"
+    monkeypatch.setattr(copilot, "ensure_token", AsyncMock())
+    monkeypatch.setattr(copilot, "is_authenticated", lambda: True)
+    monkeypatch.setattr(
+        copilot,
+        "list_models",
+        AsyncMock(
+            return_value=[
+                ModelInfo(
+                    id=m,
+                    name=m,
+                    provider=copilot.name,
+                    supported_endpoints=("/chat/completions",),
+                )
+                for m in ("gemini-4-neon", "gemini-4-carbon")
+            ]
+        ),
+    )
+    sent = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl_1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": body["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    class _OtherProvider(BaseProvider):
+        name = "custom"
+
+        def is_authenticated(self) -> bool:
+            return True
+
+        async def list_models(self) -> list[ModelInfo]:
+            return [ModelInfo(id="gemini-4-carbon", name="Carbon", provider=self.name)]
+
+        async def chat_completion(self, request: ChatRequest) -> ChatResponse:
+            raise AssertionError("custom provider must not be called")
+
+    copilot._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    other = _OtherProvider()
+    router = _router(copilot, model="gemini-4-neon")
+    router.providers = {"custom": other, "github-copilot": copilot}
+    router._models_cache.clear()
+    router._models_cache_ttl.clear()
+    router._priorities_cache.set(
+        PrioritiesConfig(
+            priorities=["custom/gemini-4-carbon", "github-copilot/gemini-4-carbon"],
+            fallback=FallbackConfig(strategy=FallbackStrategy.NONE, maxRetries=0),
+        )
+    )
+    app = FastAPI()
+    app.state.reasoning_capsule_codec = ReasoningCapsuleCodec(_CAPSULE_KEY)
+    app.include_router(gemini_router)
+    turns = [
+        {
+            "role": "model",
+            "parts": [{"text": "old", "thoughtSignature": _chat_signature("gemini-4-neon")}],
+        },
+        {"role": "user", "parts": [{"text": "hello"}]},
+    ]
+    with patch("router_maestro.server.routes.gemini.get_router", return_value=router):
+        with TestClient(app) as client:
+            ok = client.post(
+                "/api/gemini/v1beta/models/gemini-4-carbon:generateContent",
+                json={"contents": turns},
+            )
+            assert ok.status_code == 200, ok.text
+            assert len(sent) == 1 and sent[0]["model"] == "gemini-4-carbon"
+
+            rejected = client.post(
+                "/api/gemini/v1beta/models/custom/gemini-4-carbon:generateContent",
+                json={"contents": turns},
+            )
+            assert rejected.status_code == 400
+            assert rejected.json()["error"]["message"] == "Invalid reasoning capsule"
+            assert client.portal is not None
+            client.portal.call(copilot.close)

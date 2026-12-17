@@ -20,6 +20,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field
 
+from router_maestro.cli.client import ModelAliasError, request_model_aliases
 from router_maestro.cli.client_configs import get_client
 from router_maestro.cli.client_configs.base import (
     ContextWindowChoice,
@@ -37,6 +38,7 @@ from router_maestro.cli.client_configs.claude_code import (
 )
 from router_maestro.cli.client_configs.dsh import redact_dsh_settings
 from router_maestro.config import PROJECTS_FILE, ContextConfig, ContextsConfig, load_contexts_config
+from router_maestro.config.contexts import ModelAliases
 from router_maestro.config.settings import write_json_owner_only
 
 PortalClient = Literal["claude-code", "codex", "gemini", "dsh"]
@@ -291,6 +293,17 @@ class PortalService:
             models = [model for model in raw_models if isinstance(model, dict)]
             self._model_cache[name] = (self._clock(), models)
             return models
+
+    async def model_aliases(self, name: str, update: ModelAliases | None = None) -> ModelAliases:
+        """Use this context's endpoint and authentication for both reads and edits."""
+        context = self.get_context(name)
+        try:
+            async with self._http_client(20.0) as client:
+                return await request_model_aliases(
+                    client, context.endpoint, self._headers(context), update
+                )
+        except ModelAliasError as error:
+            raise PortalServiceError(error.status_code, str(error)) from error
 
     async def get_auto_config(self, name: str) -> dict[str, Any]:
         """Return the selected server's revisioned Auto configuration."""

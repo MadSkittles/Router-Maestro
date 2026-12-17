@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from router_maestro.auth.storage import ApiKeyCredential
+from router_maestro.config.contexts import default_model_aliases
 from router_maestro.protocols import ConversionMode, RequestManifest, WireProtocol
 from router_maestro.providers.base import (
     ModelInfo,
@@ -343,17 +344,10 @@ async def test_deepseek_catalog_falls_back_to_documented_models_on_transport_err
     ]
 
 
-def test_deepseek_current_and_retired_model_aliases_are_provider_owned() -> None:
-    provider = _provider()
-
-    assert provider.model_aliases() == {
-        "deepseek-flash": "deepseek-flash",
-        "deepseek-v4-pro": "deepseek-v4-pro",
-        "deepseek-v4-flash": "deepseek-flash",
-        "deepseek-v4-flash-vision-exp": "deepseek-flash",
-        "deepseek/deepseek-v4-flash": "deepseek-flash",
-        "deepseek/deepseek-v4-flash-vision-exp": "deepseek-flash",
-    }
+def test_deepseek_uses_only_context_aliases() -> None:
+    assert _provider().model_aliases() == {}
+    aliases = default_model_aliases()
+    assert aliases["deepseek-v4-pro"] == "deepseek/deepseek-v4-pro"
 
 
 @pytest.mark.parametrize(
@@ -369,7 +363,12 @@ def test_deepseek_current_and_retired_model_aliases_are_provider_owned() -> None
 def test_deepseek_flash_aliases_normalize_to_canonical_model(model_id: str) -> None:
     router = Router.__new__(Router)
     router.providers = {"deepseek": _provider()}
-    router._model_aliases = None
+    router._model_aliases = default_model_aliases()
+    model = ModelInfo(id="deepseek-flash", name="Flash", provider="deepseek")
+    router._models_cache = {
+        model.id: ("deepseek", model),
+        f"deepseek/{model.id}": ("deepseek", model),
+    }
 
     assert router._normalize_model_alias(model_id) == "deepseek/deepseek-flash"
 
@@ -377,7 +376,12 @@ def test_deepseek_flash_aliases_normalize_to_canonical_model(model_id: str) -> N
 def test_deepseek_current_qualified_model_is_not_rewritten() -> None:
     router = Router.__new__(Router)
     router.providers = {"deepseek": _provider()}
-    router._model_aliases = None
+    router._model_aliases = default_model_aliases()
+    model = ModelInfo(id="deepseek-flash", name="Flash", provider="deepseek")
+    router._models_cache = {
+        model.id: ("deepseek", model),
+        f"deepseek/{model.id}": ("deepseek", model),
+    }
 
     assert router._normalize_model_alias("deepseek/deepseek-flash") == ("deepseek/deepseek-flash")
 

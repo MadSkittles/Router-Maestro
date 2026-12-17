@@ -148,6 +148,15 @@ To delegate the work, start at
 [AI-assisted deployment](docs/deployment.md#ai-assisted-deployment) or
 [AI-assisted client configuration](docs/configuration.md#ai-assisted-client-configuration).
 
+## Model aliases
+
+Use `router-maestro model alias list` to see the selected deployment's mappings.
+To create or change one, run
+`router-maestro model alias set my-assistant github-copilot/gemini-4-neon`
+or open **Model Aliases** in `router-maestro web`. The server checks the ID
+against its catalog and applies the mapping to new requests from all clients.
+See [Model aliases](docs/configuration.md#model-aliases) for matching rules and defaults.
+
 ## Router-Maestro Auto
 
 Select the virtual model ID `router-maestro` to enable server-side automatic
