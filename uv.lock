@@ -574,7 +574,7 @@ wheels = [
 
 [[package]]
 name = "router-maestro"
-version = "0.9.22"
+version = "0.9.23"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },

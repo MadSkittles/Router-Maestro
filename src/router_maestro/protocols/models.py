@@ -154,6 +154,7 @@ class ImageContent:
     media_type: str | None = None
     detail: str | None = None
     source_kind: str | None = None
+    filename: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.source, bytearray | memoryview):
@@ -168,6 +169,7 @@ class FileContent:
     filename: str | None = None
     media_type: str | None = None
     source_kind: str | None = None
+    detail: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.source, bytearray | memoryview):
@@ -240,6 +242,8 @@ ContentBlock: TypeAlias = (  # noqa: UP040 - Python 3.11
 
 @dataclass(frozen=True, slots=True)
 class ToolResult:
+    """A tool's output, optionally accompanied by ordered media attachments."""
+
     call_id: str
     content: tuple[ContentBlock, ...] = ()
     structured_content: FrozenJsonValue = None
@@ -247,6 +251,7 @@ class ToolResult:
     item_id: str | None = None
     kind: str = "function"
     namespace: str | None = None
+    media_resolution: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "content", tuple(self.content))

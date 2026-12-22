@@ -55,7 +55,12 @@ class CopilotResponsesCodec:
             return True
         if "image_url" in value:
             return True
-        content = value.get("content")
+        field = (
+            "output"
+            if item_type in ("function_call_output", "custom_tool_call_output")
+            else "content"
+        )
+        content = value.get(field)
         if isinstance(content, list):
             return any(CopilotResponsesCodec.input_has_vision(item, depth + 1) for item in content)
         return False

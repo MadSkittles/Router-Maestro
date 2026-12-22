@@ -284,6 +284,21 @@ class TestProviderBase:
                 }
             ]
         )
+        assert provider._responses_input_has_vision(
+            [
+                {
+                    "type": "function_call_output",
+                    "call_id": "read_1",
+                    "output": [
+                        {"type": "input_text", "text": "{}"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                    ],
+                }
+            ]
+        )
+        assert not provider._responses_input_has_vision(
+            [{"type": "function_call_output", "output": '{"type":"input_image"}'}]
+        )
 
     @pytest.mark.asyncio
     async def test_copilot_models_skip_completion_only_catalog_entries(self):

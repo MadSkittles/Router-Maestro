@@ -4,6 +4,15 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
+## v0.9.23 (2026-12-23)
+
+### Fixed
+
+- Antigravity can continue a Gemini conversation after `read_file` returns an
+  image. Router-Maestro now accepts [multimodal tool results](docs/api-translation.md#gemini-tool-result-images)
+  with `functionResponse.parts` and `mediaResolution` and preserves the image
+  and its tool call ID across parallel calls.
+
 ## v0.9.22 (2026-12-17)
 
 ### Added

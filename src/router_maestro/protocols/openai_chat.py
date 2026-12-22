@@ -16,6 +16,7 @@ from router_maestro.protocols._tool_namespace import (
 )
 from router_maestro.protocols._tool_result_projection import (
     ToolResultProjectionError,
+    iter_chat_input,
     project_tool_result_output,
     unproject_tool_result_output,
 )
@@ -46,6 +47,7 @@ from router_maestro.protocols.openai_common import (
     decode_tool_choice,
     decode_usage,
     encode_arguments,
+    encode_image_detail,
     encode_stream_usage,
     encode_tool_choice,
     encode_usage,
@@ -1419,7 +1421,7 @@ def _encode_request(
                 target_binding=target_binding,
                 allow_reasoning_opaque=allow_reasoning_opaque,
             )
-            for index, item in enumerate(request.input)
+            for index, item in iter_chat_input(request.input)
         ],
     }
     _put(payload, "stream", request.stream, request, source_name="stream", default=False)
@@ -1580,7 +1582,7 @@ def _encode_message(
                 )
             image: dict[str, Any] = {"url": image_url}
             if part.detail is not None:
-                image["detail"] = part.detail
+                image["detail"] = encode_image_detail(part.detail)
             text_blocks.append({"type": "image_url", "image_url": image})
         elif isinstance(part, FileContent):
             reject(_PROTOCOL, part_path, "Chat Completions does not support file blocks")
@@ -1965,7 +1967,7 @@ def chat_request_to_semantic(request: ChatRequest) -> SemanticRequest:
 def semantic_to_chat_request(request: SemanticRequest) -> ChatRequest:
     """Convert semantic IR into the legacy provider-facing Chat DTO."""
     messages = []
-    for index, item in enumerate(request.input):
+    for index, item in iter_chat_input(request.input):
         encoded = _encode_message(item, index=index)
         if "name" in encoded:
             reject(

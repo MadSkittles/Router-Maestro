@@ -8,12 +8,12 @@ and never calls this codec.
 from __future__ import annotations
 
 import base64
-import json
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
+from router_maestro.protocols._tool_result_projection import tool_result_blocks
 from router_maestro.protocols._wire import (
     decode_reject,
     is_reasoning_capsule_carrier,
@@ -2327,7 +2327,7 @@ def _encode_image(image: ImageContent, *, parameter: str) -> dict[str, Any]:
             source_kind = "base64"
         else:
             reject(_PROTOCOL, f"{parameter}.source_kind", "string image source is ambiguous")
-    if source_kind != "base64":
+    if source_kind not in {"base64", "inline_data"}:
         reject(_PROTOCOL, f"{parameter}.source_kind", "Anthropic images require base64")
     if image.media_type is None:
         reject(_PROTOCOL, f"{parameter}.media_type", "is required for base64 images")
@@ -2401,7 +2401,8 @@ def _encode_tool_result(result: ToolResult, *, parameter: str) -> dict[str, Any]
             "Anthropic tools lack namespaces",
         )
     blocks = []
-    for index, part in enumerate(result.content):
+    content = tool_result_blocks(result, protocol=_PROTOCOL, parameter=parameter)
+    for index, part in enumerate(content):
         path = f"{parameter}.content[{index}]"
         if isinstance(part, TextContent):
             blocks.append({"type": "text", "text": part.text})
@@ -2411,15 +2412,6 @@ def _encode_tool_result(result: ToolResult, *, parameter: str) -> dict[str, Any]
             blocks.append(_encode_document(part, parameter=path))
         else:
             reject(_PROTOCOL, path, f"unsupported tool result content {type(part).__name__}")
-    if result.structured_content is not None:
-        if blocks:
-            reject(_PROTOCOL, parameter, "cannot combine blocks and structured tool content")
-        blocks.append(
-            {
-                "type": "text",
-                "text": json.dumps(thaw_json(result.structured_content), ensure_ascii=False),
-            }
-        )
     payload: dict[str, Any] = {
         "type": "tool_result",
         "tool_use_id": result.call_id,
