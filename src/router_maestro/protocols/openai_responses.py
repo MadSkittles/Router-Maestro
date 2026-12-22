@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import Mapping
 from contextvars import ContextVar
@@ -13,6 +12,7 @@ from typing import Any, Literal, cast
 from router_maestro.protocols._tool_result_projection import (
     ToolResultProjectionError,
     project_tool_result_output,
+    tool_result_blocks,
     unproject_tool_result_output,
 )
 from router_maestro.protocols._wire import has_typed_block, is_reasoning_capsule_carrier
@@ -46,6 +46,7 @@ from router_maestro.protocols.openai_common import (
     decode_tool_choice,
     decode_usage,
     encode_arguments,
+    encode_image_detail,
     encode_stream_usage,
     encode_tool_choice,
     encode_usage,
@@ -3027,7 +3028,7 @@ def _encode_content_part(part: object, *, role: MessageRole, parameter: str) -> 
             reject(_PROTOCOL, f"{parameter}.source_kind", f"unsupported kind {source_kind!r}")
         result = {"type": "input_image", field: source}
         if part.detail is not None:
-            result["detail"] = part.detail
+            result["detail"] = encode_image_detail(part.detail)
         return result
     if isinstance(part, FileContent):
         if isinstance(part.source, bytes):
@@ -3194,25 +3195,18 @@ def _encode_tool_result(result: ToolResult, *, parameter: str) -> dict[str, Any]
 
 
 def _encode_tool_output(result: ToolResult, *, parameter: str) -> object:
-    if result.structured_content is not None:
-        if result.content:
-            reject(
-                _PROTOCOL,
-                f"{parameter}.content",
-                "cannot combine content and structured tool output",
-            )
-        return json.dumps(thaw_json(result.structured_content), ensure_ascii=False)
-    if not result.content:
+    blocks = tool_result_blocks(result, protocol=_PROTOCOL, parameter=parameter)
+    if not blocks:
         return ""
-    if len(result.content) == 1 and isinstance(result.content[0], TextContent):
-        return result.content[0].text
+    if len(blocks) == 1 and isinstance(blocks[0], TextContent):
+        return blocks[0].text
     return [
         _encode_content_part(
             part,
             role=MessageRole.USER,
             parameter=f"{parameter}.content[{index}]",
         )
-        for index, part in enumerate(result.content)
+        for index, part in enumerate(blocks)
     ]
 
 

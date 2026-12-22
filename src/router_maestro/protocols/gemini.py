@@ -60,13 +60,22 @@ _REQUEST_FIELDS = frozenset(
     {"contents", "systemInstruction", "generationConfig", "tools", "toolConfig", "model"}
 )
 _CONTENT_FIELDS = frozenset({"role", "parts"})
+_MEDIA_FIELDS = frozenset({"inlineData", "fileData", "mediaResolution"})
+_MEDIA_LEVELS = frozenset(
+    {
+        "MEDIA_RESOLUTION_UNSPECIFIED",
+        "MEDIA_RESOLUTION_LOW",
+        "MEDIA_RESOLUTION_MEDIUM",
+        "MEDIA_RESOLUTION_HIGH",
+        "MEDIA_RESOLUTION_ULTRA_HIGH",
+    }
+)
 _PART_FIELDS = frozenset(
     {
         "text",
         "functionCall",
         "functionResponse",
-        "inlineData",
-        "fileData",
+        *_MEDIA_FIELDS,
         "thought",
         "thoughtSignature",
     }
@@ -1105,6 +1114,7 @@ def _decode_system_instruction(value: object) -> SemanticMessage:
             present != ["text"]
             or part.get("thought") is not None
             or part.get("thoughtSignature") is not None
+            or part.get("mediaResolution") is not None
         ):
             decode_reject(_PROTOCOL, path, "system instructions support plain text parts only")
         decoded.append(
@@ -1158,6 +1168,8 @@ def _decode_content(
                 "inlineData, or fileData",
             )
         payload_field = payload_fields[0]
+        if part.get("mediaResolution") is not None and payload_field in {"text", "functionCall"}:
+            decode_reject(_PROTOCOL, f"{path}.mediaResolution", "requires a media part")
         thought = optional_bool(
             part.get("thought"), protocol=_PROTOCOL, parameter=f"{path}.thought"
         )
@@ -1244,6 +1256,7 @@ def _decode_content(
                 part.get("functionResponse"),
                 parameter=f"{path}.functionResponse",
                 prior_calls=prior_calls,
+                resolution=_decode_resolution(part, parameter=path),
             )
             # A matched call already carries the function name. Keeping it on
             # the message too would make the tool result unrepresentable on
@@ -1255,16 +1268,17 @@ def _decode_content(
                     content=(result,),
                 )
             )
-        elif payload_field == "inlineData":
-            if thought is not None or signature is not None:
-                decode_reject(_PROTOCOL, path, "inlineData cannot carry thought metadata")
-            pending.append(
-                _decode_inline_data(part.get("inlineData"), parameter=f"{path}.inlineData")
-            )
         else:
             if thought is not None or signature is not None:
-                decode_reject(_PROTOCOL, path, "fileData cannot carry thought metadata")
-            pending.append(_decode_file_data(part.get("fileData"), parameter=f"{path}.fileData"))
+                decode_reject(_PROTOCOL, path, f"{payload_field} cannot carry thought metadata")
+            media = _decode_data_part(part, parameter=path)
+            if isinstance(media, ImageContent) and media.filename is not None:
+                decode_reject(
+                    _PROTOCOL,
+                    f"{path}.{payload_field}.displayName",
+                    "image names require a function response",
+                )
+            pending.append(media)
     flush()
     if not messages:
         messages.append(SemanticMessage(role=role, content=()))
@@ -1456,12 +1470,13 @@ def _decode_function_response(
     *,
     parameter: str,
     prior_calls: dict[str, list[ToolCall]],
+    resolution: str | None,
 ) -> tuple[str, ToolResult, bool]:
     """Decode one result and report whether it consumed a prior same-name call."""
     response = require_mapping(value, protocol=_PROTOCOL, parameter=parameter)
     reject_unknown_keys(
         response,
-        frozenset({"id", "name", "response"}),
+        frozenset({"id", "name", "response", "parts"}),
         protocol=_PROTOCOL,
         parameter=parameter,
     )
@@ -1496,89 +1511,85 @@ def _decode_function_response(
         protocol=_PROTOCOL,
         parameter=f"{parameter}.response",
     )
+    attachments: list[ImageContent | FileContent] = []
+    raw_parts = response.get("parts")
+    parts = (
+        require_list(raw_parts, protocol=_PROTOCOL, parameter=f"{parameter}.parts")
+        if raw_parts is not None
+        else ()
+    )
+    for index, raw_part in enumerate(parts):
+        path = f"{parameter}.parts[{index}]"
+        part = require_mapping(raw_part, protocol=_PROTOCOL, parameter=path)
+        reject_unknown_keys(part, _MEDIA_FIELDS, protocol=_PROTOCOL, parameter=path)
+        attachments.append(_decode_data_part(part, parameter=path))
+    if resolution is not None and not attachments:
+        decode_reject(_PROTOCOL, f"{parameter}.parts", "mediaResolution requires media")
     is_error = set(structured) == {"error"}
     return (
         name,
         ToolResult(
             call_id=call_id,
+            content=tuple(attachments),
             structured_content=structured,
             is_error=is_error,
+            media_resolution=resolution,
         ),
         matched,
     )
 
 
-def _decode_inline_data(value: object, *, parameter: str) -> ImageContent | FileContent:
-    data = require_mapping(value, protocol=_PROTOCOL, parameter=parameter)
+def _decode_resolution(part: Mapping[str, Any], *, parameter: str) -> str | None:
+    value = part.get("mediaResolution")
+    if value is None:
+        return None
+    path = f"{parameter}.mediaResolution"
+    resolution = require_mapping(value, protocol=_PROTOCOL, parameter=path)
+    reject_unknown_keys(resolution, frozenset({"level"}), protocol=_PROTOCOL, parameter=path)
+    level = require_string(resolution.get("level"), protocol=_PROTOCOL, parameter=f"{path}.level")
+    if level not in _MEDIA_LEVELS:
+        decode_reject(_PROTOCOL, f"{path}.level", "unsupported media resolution")
+    return level.removeprefix("MEDIA_RESOLUTION_").lower()
+
+
+def _decode_data_part(part: Mapping[str, Any], *, parameter: str) -> ImageContent | FileContent:
+    inline = part.get("inlineData") is not None
+    if inline == (part.get("fileData") is not None):
+        decode_reject(_PROTOCOL, parameter, "expected exactly one of inlineData or fileData")
+    field = "inlineData" if inline else "fileData"
+    source_field = "data" if inline else "fileUri"
+    path = f"{parameter}.{field}"
+    data = require_mapping(part[field], protocol=_PROTOCOL, parameter=path)
     reject_unknown_keys(
         data,
-        frozenset({"mimeType", "data", "displayName"}),
+        frozenset({"mimeType", source_field, "displayName"}),
         protocol=_PROTOCOL,
-        parameter=parameter,
+        parameter=path,
     )
-    media_type = require_string(
-        data.get("mimeType"),
-        protocol=_PROTOCOL,
-        parameter=f"{parameter}.mimeType",
-        allow_empty=False,
-    )
-    source = require_string(data.get("data"), protocol=_PROTOCOL, parameter=f"{parameter}.data")
-    filename = optional_string(
-        data.get("displayName"),
-        protocol=_PROTOCOL,
-        parameter=f"{parameter}.displayName",
-    )
-    if media_type.startswith("image/"):
-        if filename is not None:
-            decode_reject(_PROTOCOL, f"{parameter}.displayName", "image name is not modeled")
-        return ImageContent(
-            source=source,
-            media_type=media_type,
-            source_kind="inline_data",
+    media_type = None
+    if inline or data.get("mimeType") is not None:
+        media_type = require_string(
+            data.get("mimeType"),
+            protocol=_PROTOCOL,
+            parameter=f"{path}.mimeType",
+            allow_empty=False,
         )
-    return FileContent(
-        source=source,
-        filename=filename,
-        media_type=media_type,
-        source_kind="inline_data",
-    )
-
-
-def _decode_file_data(value: object, *, parameter: str) -> ImageContent | FileContent:
-    data = require_mapping(value, protocol=_PROTOCOL, parameter=parameter)
-    reject_unknown_keys(
-        data,
-        frozenset({"mimeType", "fileUri", "displayName"}),
-        protocol=_PROTOCOL,
-        parameter=parameter,
-    )
-    media_type = optional_string(
-        data.get("mimeType"), protocol=_PROTOCOL, parameter=f"{parameter}.mimeType"
-    )
     source = require_string(
-        data.get("fileUri"),
+        data.get(source_field),
         protocol=_PROTOCOL,
-        parameter=f"{parameter}.fileUri",
-        allow_empty=False,
+        parameter=f"{path}.{source_field}",
+        allow_empty=inline,
     )
     filename = optional_string(
-        data.get("displayName"),
-        protocol=_PROTOCOL,
-        parameter=f"{parameter}.displayName",
+        data.get("displayName"), protocol=_PROTOCOL, parameter=f"{path}.displayName"
     )
-    if media_type is not None and media_type.startswith("image/"):
-        if filename is not None:
-            decode_reject(_PROTOCOL, f"{parameter}.displayName", "image name is not modeled")
-        return ImageContent(
-            source=source,
-            media_type=media_type,
-            source_kind="file_uri",
-        )
-    return FileContent(
+    content_type = ImageContent if media_type and media_type.startswith("image/") else FileContent
+    return content_type(
         source=source,
         filename=filename,
         media_type=media_type,
-        source_kind="file_uri",
+        source_kind="inline_data" if inline else "file_uri",
+        detail=_decode_resolution(part, parameter=parameter),
     )
 
 
@@ -2099,6 +2110,13 @@ def _encode_content(
     return result
 
 
+def _encode_resolution(detail: str, *, parameter: str) -> dict[str, str]:
+    level = f"MEDIA_RESOLUTION_{detail.upper()}"
+    if level not in _MEDIA_LEVELS:
+        reject(_PROTOCOL, parameter, "unsupported media resolution")
+    return {"level": level}
+
+
 def _encode_data_part(
     part: ImageContent | FileContent,
     *,
@@ -2110,7 +2128,6 @@ def _encode_data_part(
             source_kind = "inline_data"
         else:
             reject(_PROTOCOL, f"{parameter}.source_kind", "string data source is ambiguous")
-    display_name = part.filename if isinstance(part, FileContent) else None
     if source_kind in {"inline_data", "base64"}:
         if part.media_type is None:
             reject(_PROTOCOL, f"{parameter}.media_type", "inlineData requires a MIME type")
@@ -2119,20 +2136,25 @@ def _encode_data_part(
             if isinstance(part.source, bytes)
             else part.source
         )
-        inline: dict[str, Any] = {"mimeType": part.media_type, "data": data}
-        if display_name is not None:
-            inline["displayName"] = display_name
-        return {"inlineData": inline}
-    if source_kind in {"file_uri", "url"}:
+        field = "inlineData"
+        value = {"data": data}
+    elif source_kind in {"file_uri", "url"}:
         if isinstance(part.source, bytes):
             reject(_PROTOCOL, parameter, "fileData URI must be text")
-        file_data: dict[str, Any] = {"fileUri": part.source}
-        if part.media_type is not None:
-            file_data["mimeType"] = part.media_type
-        if display_name is not None:
-            file_data["displayName"] = display_name
-        return {"fileData": file_data}
-    reject(_PROTOCOL, f"{parameter}.source_kind", f"unsupported kind {source_kind!r}")
+        field = "fileData"
+        value = {"fileUri": part.source}
+    else:
+        reject(_PROTOCOL, f"{parameter}.source_kind", f"unsupported kind {source_kind!r}")
+    if part.media_type is not None:
+        value["mimeType"] = part.media_type
+    if part.filename is not None:
+        value["displayName"] = part.filename
+    encoded = {field: value}
+    if part.detail is not None and part.detail != "auto":
+        encoded["mediaResolution"] = _encode_resolution(
+            part.detail, parameter=f"{parameter}.detail"
+        )
+    return encoded
 
 
 def _encode_function_call(
@@ -2181,18 +2203,21 @@ def _encode_function_response(
             f"{parameter}.namespace",
             "Gemini function responses lack namespaces",
         )
-    if result.content and result.structured_content is not None:
-        reject(_PROTOCOL, parameter, "cannot combine content and structured function output")
-    if result.content:
-        texts = []
-        for index, part in enumerate(result.content):
-            if not isinstance(part, TextContent):
+    texts = []
+    attachments = []
+    for index, part in enumerate(result.content):
+        path = f"{parameter}.content[{index}]"
+        if isinstance(part, ImageContent | FileContent):
+            attachments.append(_encode_data_part(part, parameter=path))
+        elif isinstance(part, TextContent):
+            if result.structured_content is not None or attachments:
                 reject(
-                    _PROTOCOL,
-                    f"{parameter}.content[{index}]",
-                    "Gemini function responses support structured/text data only",
+                    _PROTOCOL, path, "tool text must precede media and replace structured output"
                 )
             texts.append(part.text)
+        else:
+            reject(_PROTOCOL, path, "unsupported function result content")
+    if texts:
         response: dict[str, Any] = {"result": "".join(texts)}
     elif result.structured_content is None:
         response = {}
@@ -2204,13 +2229,17 @@ def _encode_function_response(
             response = dict(raw)
     if result.is_error and set(response) != {"error"}:
         response = {"error": response}
-    return {
-        "functionResponse": {
-            "id": result.call_id,
-            "name": name,
-            "response": response,
-        }
-    }
+    function_response: dict[str, Any] = {"id": result.call_id, "name": name, "response": response}
+    if attachments:
+        function_response["parts"] = attachments
+    payload = {"functionResponse": function_response}
+    if result.media_resolution is not None:
+        if not attachments:
+            reject(_PROTOCOL, f"{parameter}.media_resolution", "mediaResolution requires media")
+        payload["mediaResolution"] = _encode_resolution(
+            result.media_resolution, parameter=f"{parameter}.media_resolution"
+        )
+    return payload
 
 
 def _encode_reasoning_part(

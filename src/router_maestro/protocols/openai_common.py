@@ -35,6 +35,15 @@ def decode_reject(protocol: WireProtocol, parameter: str, reason: str) -> Never:
     raise ProtocolDecodeError(protocol, parameter, reason)
 
 
+def encode_image_detail(detail: str) -> str:
+    """Map advisory Gemini resolutions to portable Chat and Responses detail levels."""
+    if detail in {"unspecified", "medium"}:
+        return "auto"
+    if detail == "ultra_high":
+        return "high"
+    return detail
+
+
 def require_mapping(
     value: object,
     *,

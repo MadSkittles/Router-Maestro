@@ -35,6 +35,8 @@ from router_maestro.protocols import (
     ToolResult,
     Usage,
     WireProtocol,
+    semantic_request_to_legacy_chat,
+    semantic_to_chat_request,
 )
 
 _MODEL = "gemini-example"
@@ -248,6 +250,216 @@ async def test_function_call_id_maps_only_to_call_result_correlation(
     tool_result = anthropic["messages"][1]["content"][0]
     assert tool_result["type"] == "tool_result"
     assert tool_result["tool_use_id"] == expected_id
+
+
+@pytest.mark.asyncio
+async def test_function_response_media_round_trips_and_stays_in_native_tool_outputs() -> None:
+    call = {"name": "read_file", "id": "read"}
+    output = {"output": {"$ref": "chart.png"}, "value": [2, 3]}
+    result = {
+        "functionResponse": {
+            **call,
+            "response": output,
+            "parts": [
+                {
+                    "inlineData": {
+                        "mimeType": "image/png",
+                        "displayName": "chart.png",
+                        "data": "AA==",
+                    },
+                    "mediaResolution": {"level": "MEDIA_RESOLUTION_LOW"},
+                },
+                {"inlineData": {"mimeType": "image/jpeg", "data": "AQ=="}},
+            ],
+        },
+        "mediaResolution": {"level": "MEDIA_RESOLUTION_HIGH"},
+    }
+    payload = _request(
+        {"role": "model", "parts": [{"functionCall": call}]},
+        {"role": "user", "parts": [result]},
+        generationConfig={"maxOutputTokens": 64},
+    )
+    runtime = _runtime()
+    assert runtime.inspect_request(payload).images
+    semantic = await runtime.decode_request(payload)
+    message = semantic.input[1]
+    assert isinstance(message, SemanticMessage)
+    tool = message.content[0]
+    assert isinstance(tool, ToolResult)
+    assert tool.call_id == call["id"]
+    assert len(tool.content) == 2
+    assert (await runtime.encode_request(semantic))["contents"][1]["parts"] == [result]
+
+    responses = await OpenAIResponsesRuntime().encode_request(semantic)
+    item = responses["input"][-1]
+    assert (item["type"], item["call_id"]) == ("function_call_output", "read")
+    assert json.loads(item["output"][0]["text"]) == output
+    assert json.loads(item["output"][1]["text"]) == {"displayName": "chart.png"}
+    assert item["output"][2:] == [
+        {"type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "low"},
+        {"type": "input_image", "image_url": "data:image/jpeg;base64,AQ==", "detail": "high"},
+    ]
+
+    messages = await AnthropicMessagesRuntime().encode_request(semantic)
+    block = messages["messages"][-1]["content"][0]
+    assert (block["type"], block["tool_use_id"]) == ("tool_result", "read")
+    assert json.loads(block["content"][0]["text"]) == output
+    assert json.loads(block["content"][1]["text"]) == {"displayName": "chart.png"}
+    assert [b["source"] for b in block["content"][2:]] == [
+        {"type": "base64", "media_type": "image/png", "data": "AA=="},
+        {"type": "base64", "media_type": "image/jpeg", "data": "AQ=="},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_parallel_response_images_stay_correlated_and_precede_the_next_turn() -> None:
+    calls = [{"name": "read_file", "id": key} for key in ("one", "two")]
+    results = [
+        {
+            "role": "model",
+            "parts": [
+                {
+                    "functionResponse": {
+                        **call,
+                        "response": {"output": call["id"]},
+                        "parts": [
+                            {
+                                "inlineData": {"mimeType": "image/png", "data": data},
+                                "mediaResolution": {"level": f"MEDIA_RESOLUTION_{level}"},
+                            }
+                        ],
+                    }
+                }
+            ],
+        }
+        for call, data, level in [(calls[1], "AA==", "MEDIUM"), (calls[0], "AQ==", "ULTRA_HIGH")]
+    ]
+    request = _request(
+        {"role": "model", "parts": [{"functionCall": call} for call in calls]},
+        *results,
+        {"role": "model", "parts": [{"text": "done"}]},
+        {"role": "user", "parts": [{"text": "continue"}]},
+    )
+    semantic = await _runtime().decode_request(request)
+    messages = (await OpenAIChatRuntime().encode_request(semantic))["messages"]
+    assert [m["role"] for m in messages] == [
+        "assistant",
+        "tool",
+        "tool",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert [m["tool_call_id"] for m in messages[1:3]] == ["two", "one"]
+    blocks = messages[3]["content"]
+    assert [json.loads(b["text"]) for b in blocks[::2]] == [
+        {"tool_call_id": "two"},
+        {"tool_call_id": "one"},
+    ]
+    assert [b["image_url"] for b in blocks[1::2]] == [
+        {"url": "data:image/png;base64,AA==", "detail": "auto"},
+        {"url": "data:image/png;base64,AQ==", "detail": "high"},
+    ]
+    for bridge in (semantic_request_to_legacy_chat, semantic_to_chat_request):
+        assert bridge(semantic).messages[3].content == blocks
+
+
+@pytest.mark.asyncio
+async def test_function_response_file_reference_is_not_silently_discarded() -> None:
+    file = {"fileUri": "files/report", "mimeType": "application/pdf", "displayName": "report.pdf"}
+    result = {
+        "name": "read_file",
+        "id": "read",
+        "response": {"output": {"$ref": "report.pdf"}},
+        "parts": [{"fileData": file}],
+    }
+    payload = _request({"role": "user", "parts": [{"functionResponse": result}]})
+    runtime = _runtime()
+    assert runtime.inspect_request(payload).files
+    semantic = await runtime.decode_request(payload)
+    assert (await runtime.encode_request(semantic))["contents"] == payload["contents"]
+    with pytest.raises(ProtocolRepresentabilityError):
+        await OpenAIChatRuntime().encode_request(semantic)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parts", [None, []])
+async def test_empty_function_response_parts_keep_the_original_tool_result(parts) -> None:
+    payload = _request(
+        {"role": "model", "parts": [{"functionCall": {"name": "read_file"}}]},
+        {
+            "role": "model",
+            "parts": [
+                {
+                    "functionResponse": {
+                        "name": "read_file",
+                        "response": {"value": 2},
+                        "parts": parts,
+                    }
+                }
+            ],
+        },
+    )
+    semantic = await _runtime().decode_request(payload)
+    chat = await OpenAIChatRuntime().encode_request(semantic)
+    assert chat["messages"][1:] == [
+        {"role": "tool", "content": '{"value": 2}', "tool_call_id": "gemini-call-0-0"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_failed_tool_with_image_preserves_error_and_media() -> None:
+    call = {"id": "capture", "name": "read_file"}
+    output = {"error": {"message": "partial result"}}
+    result = {
+        **call,
+        "response": output,
+        "parts": [{"inlineData": {"data": "AA==", "mimeType": "image/png"}}],
+    }
+    request = await _runtime().decode_request(
+        _request(
+            {"role": "model", "parts": [{"functionCall": call}]},
+            {"role": "model", "parts": [{"functionResponse": result}]},
+            generationConfig={"maxOutputTokens": 64},
+        )
+    )
+    chat = (await OpenAIChatRuntime().encode_request(request))["messages"]
+    envelope = json.loads(chat[1]["content"])
+    assert envelope["is_error"] is True and json.loads(envelope["output"]) == output
+    assert chat[2]["content"][0]["image_url"]["url"] == "data:image/png;base64,AA=="
+    messages = await AnthropicMessagesRuntime().encode_request(request)
+    block = messages["messages"][-1]["content"][0]
+    assert block["is_error"] is True and block["content"][1]["type"] == "image"
+    with pytest.raises(ProtocolRepresentabilityError, match="multi-block tool output"):
+        await OpenAIResponsesRuntime().encode_request(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parts", "suffix"),
+    [
+        ({"inlineData": {}}, ""),
+        ([1], "[0]"),
+        ([{}], "[0]"),
+        ([{"text": "unsupported"}], "[0].text"),
+        ([{"inlineData": {}, "fileData": {}}], "[0]"),
+        ([{"inlineData": {"data": "AA=="}}], "[0].inlineData.mimeType"),
+        ([{"fileData": {"fileUri": 1}}], "[0].fileData.fileUri"),
+        ([{"inlineData": {"future": True}}], "[0].inlineData.future"),
+        ([{"fileData": {}, "thoughtSignature": "x"}], "[0].thoughtSignature"),
+        (
+            [{"fileData": {"fileUri": "files/1"}, "mediaResolution": {"level": "future"}}],
+            "[0].mediaResolution.level",
+        ),
+    ],
+)
+async def test_function_response_parts_validate_nested_media_paths(parts, suffix) -> None:
+    response = {"id": "read", "name": "read_file", "response": {}, "parts": parts}
+    with pytest.raises(ProtocolDecodeError) as raised:
+        await _runtime().decode_request(
+            _request({"role": "model", "parts": [{"functionResponse": response}]})
+        )
+    assert raised.value.path == "contents[0].parts[0].functionResponse.parts" + suffix
 
 
 @pytest.mark.asyncio

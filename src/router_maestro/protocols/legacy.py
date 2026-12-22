@@ -7,7 +7,10 @@ import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
-from router_maestro.protocols._tool_result_projection import project_tool_result_output
+from router_maestro.protocols._tool_result_projection import (
+    iter_chat_input,
+    project_tool_result_output,
+)
 from router_maestro.protocols._wire import reject, thaw_json
 from router_maestro.protocols.models import (
     FileContent,
@@ -29,6 +32,7 @@ from router_maestro.protocols.models import (
     Usage,
     WireProtocol,
 )
+from router_maestro.protocols.openai_common import encode_image_detail
 
 if TYPE_CHECKING:
     from router_maestro.providers.base import ChatRequest, ChatResponse, ChatStreamChunk
@@ -48,7 +52,7 @@ def semantic_request_to_legacy_chat(request: SemanticRequest) -> ChatRequest:
         )
 
     messages = []
-    for index, item in enumerate(request.input):
+    for index, item in iter_chat_input(request.input):
         semantic = _coerce_message(item, parameter=f"input[{index}]")
         messages.append(_legacy_message(semantic, parameter=f"input[{index}]", message_cls=Message))
     tools = []
@@ -216,7 +220,7 @@ def _legacy_image(image: ImageContent, *, parameter: str) -> dict[str, Any]:
         url = image.source
     image_url: dict[str, Any] = {"url": url}
     if image.detail is not None:
-        image_url["detail"] = image.detail
+        image_url["detail"] = encode_image_detail(image.detail)
     return {"type": "image_url", "image_url": image_url}
 
 

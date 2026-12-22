@@ -190,6 +190,28 @@ that omit `index` or reuse it for every call start a new buffer whenever a new
 call ID arrives; for Responses and Messages, whose output indices identify one
 item, a changed call ID remains a protocol error.
 
+### Gemini tool result images
+
+Antigravity can return a JPEG or PNG from `read_file` in
+[`functionResponse.parts`](https://ai.google.dev/api/generate-content#FunctionResponse).
+Router-Maestro keeps the structured `response` and the ordered media together
+under the same call ID. An empty array has the same effect as omitting
+`parts`. Each attachment holds one `inlineData` or `fileData` object.
+
+Chat receives the JSON in a text `tool` message. After all consecutive tool
+results, the images follow in one `user` message as data URLs. When multiple
+calls supply images, a `tool_call_id` label precedes each group. Responses
+and Messages keep the images in the corresponding `function_call_output`
+or `tool_result`. Image names appear next to their images so a `$ref` in
+the JSON can still identify them.
+
+The image's `mediaResolution.level` overrides the hint on its enclosing part.
+Chat and Responses use `low` for low resolution, `high` for high or ultra high,
+and `auto` for medium or unspecified. Messages uses its own image sizing.
+Gemini replay retains the original levels and display names. Router-Maestro
+does not fetch Gemini file references. An upstream transport that cannot
+represent an attachment is skipped before sending the request.
+
 ### Gemini client history and streaming
 
 Gemini clients replay model turns differently from how a stream delivered them.

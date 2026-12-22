@@ -747,6 +747,57 @@ def gemini_chat_client(monkeypatch):
 
 
 @pytest.mark.parametrize("method", ["generateContent", "streamGenerateContent"])
+@pytest.mark.parametrize("resolution", [None, {"level": "MEDIA_RESOLUTION_HIGH"}])
+def test_antigravity_read_file_image_follows_parallel_tool_results(
+    gemini_chat_client, method, resolution
+):
+    client, sent = gemini_chat_client
+    model = "gemini-4-neon"
+    # agy 1.6.1 can put the same resolution on the result and on the image.
+    hint = {"mediaResolution": resolution} if resolution else {}
+    calls = [{"id": key, "name": "read_file"} for key in ("photo", "notes")]
+    photo = {
+        **calls[0],
+        "response": {"output": "Showing binary file of type image/jpeg"},
+        "parts": [{"inlineData": {"mimeType": "image/jpeg", "data": "/9j/"}, **hint}],
+    }
+    notes = {**calls[1], "response": {"output": "hello"}}
+    payload = {
+        "contents": [
+            {"role": "user", "parts": [{"text": "read both files"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"functionCall": calls[0], "thoughtSignature": _chat_signature(model)},
+                    {"functionCall": calls[1]},
+                ],
+            },
+            {
+                "role": "model",
+                "parts": [{"functionResponse": photo, **hint}, {"functionResponse": notes}],
+            },
+        ]
+    }
+    response = client.post(
+        f"/api/gemini/v1beta/models/github-copilot/{model}:{method}", json=payload
+    )
+    assert response.status_code == 200, response.text
+    assert len(sent) == 1
+    messages = sent[0]["messages"]
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool", "tool", "user"]
+    assert messages[1]["reasoning_opaque"] == f"private-{model}"
+    assert [m["tool_call_id"] for m in messages[2:4]] == ["photo", "notes"]
+    assert [json.loads(m["content"]) for m in messages[2:4]] == [
+        photo["response"],
+        notes["response"],
+    ]
+    image = {"url": "data:image/jpeg;base64,/9j/"}
+    if resolution:
+        image["detail"] = "high"
+    assert messages[4]["content"] == [{"type": "image_url", "image_url": image}]
+
+
+@pytest.mark.parametrize("method", ["generateContent", "streamGenerateContent"])
 @pytest.mark.parametrize("target", ["gemini-4-carbon", "gemini-4-hydrogen", "work"])
 def test_gemini_model_switch_preserves_conversation_and_drops_old_reasoning(
     gemini_chat_client, method, target
