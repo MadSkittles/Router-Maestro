@@ -888,3 +888,165 @@ def test_portal_alias_failures_keep_actionable_errors(tmp_path, status, body, ex
         response = client.get("/api/contexts/hk/model-aliases")
         assert response.status_code == status
         assert expected in response.text
+
+
+def test_web_search_editor_targets_selected_context_and_preserves_config(tmp_path):
+    server = {
+        "web_search": "disabled",
+        "revision": "a" * 64,
+        "auto": {"mode": "task-router"},
+        "audit": {"enabled": False},
+        "beta_strip": ["existing"],
+    }
+    writes = []
+    providers = [{"id": "other-search", "display_name": "Other", "supports_fetch": True}]
+
+    def serve(request: httpx.Request):
+        assert request.headers["Authorization"] == "Bearer sk-rm-secret"
+        if request.url == "https://router.example/api/admin/web-search/providers":
+            return httpx.Response(200, json={"providers": providers})
+        assert request.url == "https://router.example/api/admin/priorities"
+        if request.method == "PATCH":
+            body = json.loads(request.content)
+            writes.append(body)
+            server.update(body, revision="b" * 64)
+        return httpx.Response(200, json=server)
+
+    with TestClient(
+        create_portal_app(_service(tmp_path, transport=httpx.MockTransport(serve)))
+    ) as client:
+        path = "/api/contexts/hk/web-search"
+        initial = client.get(path).json()
+        assert initial == {"web_search": "disabled", "revision": "a" * 64, "providers": providers}
+        update = {"revision": initial["revision"], "web_search": "other-search"}
+        assert client.put(path, json={**update, "web_search": "deepseek"}).status_code == 422
+        expected = {**server, **update}
+        response = client.put(path, json=update)
+        assert response.json() == {
+            "web_search": "other-search",
+            "revision": "b" * 64,
+            "providers": providers,
+        }
+        assert client.put(path, json=update).status_code == 409
+        providers.clear()
+        saved = client.get(path).json()
+        assert saved["web_search"] == "other-search" and saved["providers"] == []
+        assert (
+            client.put(path, json={**saved, "providers": initial["providers"]}).status_code == 422
+        )
+        assert writes == [expected]
+        page = client.get("/").text
+        assert 'id="rm-search-provider"' in page and 'id="rm-codex-search-mode"' in page
+        assert "searchSave.disabled = !canSaveSearch();" in page
+        assert '<option value="deepseek">' not in page
+
+
+def test_dsh_portal_previews_and_applies_search_without_replacing_main_models(tmp_path):
+    home = tmp_path / "isolated-dsh"
+    home.mkdir()
+    target = home / "cordis.patch.yml"
+    original = (
+        "- id: agent-default-model\n"
+        "  config: {model: existing, provider: other}\n"
+        "- id: secret-plugin\n"
+        "  config: {apiKey: existing-secret}\n"
+    )
+    target.write_text(original)
+    selected = {"revision": "a" * 64, "web_search": "other-search"}
+    providers = [{"id": "other-search", "display_name": "Other", "supports_fetch": True}]
+    model = {
+        "provider": "acme",
+        "id": "acme/fast",
+        "operation_capabilities": {"native_anthropic": True},
+        "feature_capabilities": {"messages_web_search": True},
+    }
+    calls = []
+
+    def serve(request: httpx.Request):
+        assert request.method == "GET"
+        assert request.headers["authorization"] == "Bearer sk-rm-secret"
+        calls.append(request.url.path)
+        if request.url.path == "/api/admin/web-search/providers":
+            return httpx.Response(200, json={"providers": providers})
+        if request.url.path == "/api/admin/priorities":
+            return httpx.Response(200, json=selected)
+        if request.url.path == "/api/admin/models":
+            return httpx.Response(200, json={"models": [model, *_catalog()["models"]]})
+        raise AssertionError(request.url.path)
+
+    service = _service(
+        tmp_path, transport=httpx.MockTransport(serve), environment={"DSH_HOME": str(home)}
+    )
+    with TestClient(create_portal_app(service)) as client:
+        assert client.get("/api/meta").json()["custom_dsh_home"]
+        body = {
+            "context": "hk",
+            "client": "dsh",
+            "dsh_search": "standalone",
+            "dsh_fetch": "provider",
+        }
+        preview = client.post("/api/config/preview", json=body)
+        assert preview.status_code == 200 and target.read_text() == original
+        assert preview.json()["search_provider"] == "Other"
+        assert preview.json()["target_path"] == str(target)
+        assert "sendOriginalQuestion: false" in preview.json()["content"]
+        assert "https://router.example/api/anthropic/v1/tools" in preview.json()["content"]
+        assert "existing-secret" not in preview.text and "sk-rm-secret" not in preview.text
+        assert not list(home.glob("*.backup.*"))
+        providers[0]["supports_fetch"] = False
+        assert client.post("/api/config/apply", json=body).status_code == 400
+        assert target.read_text() == original
+        providers[0]["supports_fetch"] = True
+        saved = client.post("/api/config/apply", json=body)
+        assert saved.status_code == 200 and saved.json()["content"] == preview.json()["content"]
+        assert Path(saved.json()["backup_path"]).read_text() == original
+        assert target.read_text().startswith(original)
+        assert "fetchProvider: deepseek-fetch-api" in target.read_text()
+        assert "/api/admin/models" not in calls
+        selected["web_search"] = "disabled"
+        assert client.post("/api/config/preview", json=body).status_code == 400
+        calls.clear()
+        catalog = client.get("/api/contexts/hk/models").json()
+        assert catalog["messages_search_models"] == ["acme/fast"]
+        messages = {
+            **body,
+            "dsh_search": "messages",
+            "dsh_search_model": "acme/fast",
+            "dsh_fetch": "http",
+        }
+        preview = client.post("/api/config/preview", json=messages)
+        saved = client.post("/api/config/apply", json=messages)
+        assert saved.status_code == 200 and saved.json()["content"] == preview.json()["content"]
+        assert "existing-secret" not in saved.text
+        assert "model: acme/fast" in target.read_text()
+        assert "searchProvider: deepseek-official" in target.read_text()
+        assert "fetchProvider: http" in target.read_text()
+        assert target.read_text().startswith(original)
+        assert set(calls) == {"/api/admin/models"}
+        assert not (home / "settings.yaml").exists()
+        for invalid in (
+            {"client": "codex"},
+            {"level": "project"},
+            {"dsh_search_model": "no/such-model"},
+            {"standalone_web_search": True},
+        ):
+            assert (
+                client.post("/api/config/preview", json={**messages, **invalid}).status_code == 400
+            )
+
+
+async def test_codex_live_search_config_preview_and_apply(tmp_path):
+    service = _service(tmp_path)
+    request = PortalConfigRequest(
+        context="hk",
+        client="codex",
+        main_model="openai/gpt-5.6-sol",
+        update_model_catalog=False,
+        standalone_web_search=True,
+    )
+    for result in [await service.preview_config(request), await service.apply_config(request)]:
+        config = tomllib.loads(result.content)
+        assert config["web_search"] == "live"
+        assert config["features"]["standalone_web_search"] is True
+        assert config["model_providers"]["router-maestro"]["supports_standalone_web_search"]
+        assert "sk-rm-secret" not in result.content

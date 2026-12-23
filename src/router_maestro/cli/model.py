@@ -12,6 +12,7 @@ from rich.text import Text
 from router_maestro.cli.client import AdminClientError, ServerNotRunningError, get_admin_client
 from router_maestro.cli.client_configs.prompts import select_dropdown, supports_dropdowns
 from router_maestro.config import AutoCapabilityPolicy, AutoMode, AutoTaskType
+from router_maestro.config.priorities import WEB_SEARCH_DISABLED
 from router_maestro.routing.model_ref import qualify_model_id
 from router_maestro.utils.model_match import normalize_model_id
 
@@ -306,6 +307,60 @@ def refresh_models() -> None:
             raise typer.Exit(1)
     except Exception as e:
         _handle_server_error(e)
+
+
+@app.command(name="web-search")
+def web_search(
+    backend: Annotated[
+        str | None,
+        typer.Argument(help="Provider ID or disabled. Omit to list connected providers."),
+    ] = None,
+    select: Annotated[bool, typer.Option("--select", help="Choose from the live list.")] = False,
+) -> None:
+    """Choose the active server's standalone search provider. Retrieval may incur charges."""
+    if select and backend is not None:
+        raise typer.BadParameter("Use a provider ID or --select.")
+    client = get_admin_client()
+    try:
+        data = asyncio.run(client.get_runtime_config())
+        if "web_search" not in data:
+            raise AdminClientError("Update this Router-Maestro server to manage web search.")
+        providers = asyncio.run(client.list_search_providers())
+        choices = [("Disabled", WEB_SEARCH_DISABLED)]
+        for provider in providers:
+            tools = "search + fetch" if provider.supports_fetch else "search only"
+            choices.append((f"{provider.display_name} ({provider.id}) — {tools}", provider.id))
+        available = {value for _, value in choices}
+        if select:
+            if supports_dropdowns():
+                backend = select_dropdown(
+                    "Web search provider", choices, default=data["web_search"]
+                )
+            else:
+                from rich.prompt import Prompt
+
+                for label, _ in choices:
+                    console.print(Text(label))
+                backend = Prompt.ask("Provider ID", choices=[value for _, value in choices])
+        if backend is not None and backend not in available:
+            raise typer.BadParameter("Choose a connected search provider or disabled.")
+        if backend is not None and backend != data["web_search"]:
+            revision = data.pop("revision")
+            data["web_search"] = backend
+            data = asyncio.run(client.patch_runtime_config(config=data, revision=revision))
+            if data.get("web_search") != backend:
+                raise AdminClientError("The server did not apply the web search setting.")
+    except AdminClientError as error:
+        _handle_server_error(error)
+        return
+    console.print(Text(f"Web search backend: {data['web_search']}"))
+    if backend is None:
+        if data["web_search"] not in available:
+            console.print("[yellow]The saved provider is unavailable.[/yellow]")
+        if not providers:
+            console.print("No search provider connected. Run router-maestro auth login.")
+        for label, _ in choices[1:]:
+            console.print(Text(label))
 
 
 alias_app = typer.Typer(no_args_is_help=True, help="Manage model aliases on the active context")

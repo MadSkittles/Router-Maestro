@@ -481,13 +481,19 @@ class ClientConfig(ABC):
 
     # ---- template method (owns the whole flow) -------------------------
 
-    def generate(self, *, id_style: IdStyle | None = None) -> None:
+    def generate(
+        self, *, id_style: IdStyle | None = None, user_options: dict | None = None
+    ) -> None:
         """Run the full interactive config-generation flow for this client."""
         level, path = self._select_level_and_path()
+        if user_options and level != "user":
+            raise typer.BadParameter("Choose user scope to apply these configuration options.")
         _backup_if_exists(path)
         models = self.load_models()
         selections = self.select_models(models, level=level, path=path)
         extras = self.prompt_extras(selections)
+        if user_options:
+            extras.update(user_options)
         id_style = self.resolve_id_style(id_style, [selection.model for selection in selections])
         model_strings = {
             selection.slot: self.resolve_model_selection(selection, id_style)

@@ -443,6 +443,7 @@ class CopilotCatalog:
             parallel_tools_support = normalize_catalog_boolean(supports, "parallel_tool_calls")
             structured_output_support = normalize_catalog_boolean(supports, "structured_output")
             files_support = normalize_catalog_boolean(supports, "files")
+            operations = derive_operations(model)
             models.append(
                 ModelInfo(
                     id=model_id,
@@ -458,7 +459,7 @@ class CopilotCatalog:
                     supports_vision=vision_support is True,
                     reasoning_effort_values=reasoning_values,
                     supported_endpoints=supported_endpoints,
-                    operation_capabilities=derive_operations(model),
+                    operation_capabilities=operations,
                     feature_capabilities={
                         **({Feature.TOOLS: tools_support} if tools_support is not None else {}),
                         **({Feature.VISION: vision_support} if vision_support is not None else {}),
@@ -482,6 +483,11 @@ class CopilotCatalog:
                             else {}
                         ),
                         **({Feature.FILES: files_support} if files_support is not None else {}),
+                        **(
+                            {"messages_web_search": False}
+                            if operations.get(Operation.NATIVE_ANTHROPIC) is True
+                            else {}
+                        ),
                     },
                     transport_capabilities=transport_capabilities(supported_endpoints),
                 )

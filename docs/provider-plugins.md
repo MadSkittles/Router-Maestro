@@ -110,6 +110,40 @@ the dispatcher discards incompatible reasoning before encoding the new
 request. Every replayed capsule retains its original affinity. Advanced
 model RoutePlans remain independent of translation and plugin registration.
 
+## Standalone search and page retrieval
+
+The registry discovers these capabilities on the active provider instances,
+including those created by configured factories. Implement the protocols
+in `providers/web_search.py` and register the provider as usual.
+
+- `async search_web(self, query: WebQuery) -> list[SearchResult]` advertises
+  search. Return ordered sources with public HTTP(S) URLs.
+- `async fetch_page(self, url: str) -> WebPage` additionally enables DSH
+  Fetch and Codex open/find operations. A search-only provider is selectable.
+  Requests that need an unsupported page read fail before any paid search.
+- `validate_web_query(self, query: WebQuery) -> None` optionally checks
+  provider-specific restrictions locally before a batch starts. Also check
+  these restrictions in `search_web` for individual searches.
+
+`WebQuery` carries the original search text, count, allowed and blocked
+domains, and optional recency in days. Implement the provider's filter
+syntax, authentication, response limits and failure mapping inside the
+provider. Reject filters that cannot be honored. The server handles client
+protocols, intersects domain limits, validates URLs and filters returned
+sources. A provider making direct HTTP requests must also enforce its own
+network access policy, including DNS resolution and redirects.
+
+`GET /api/admin/web-search/providers` lists authenticated search providers by
+ID, display name and `supports_fetch`. It performs no search or inference.
+The picker uses the plugin's authentication display name or the configured
+instance ID. The ID `disabled` is reserved for turning retrieval off.
+The chosen backend is independent of generation routing. Losing a credential
+keeps the saved choice and makes standalone requests fail with HTTP 503.
+
+Provider-hosted search via Anthropic Messages uses ordinary model routing.
+Models supporting the `web_search_20250305` server tool can advertise
+`messages_web_search: true` in their feature capabilities for DSH.
+
 ## Resource endpoints
 
 Provider-specific resources, such as DeepSeek Files, are `ProviderEndpoint`

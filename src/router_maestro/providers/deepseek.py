@@ -6,10 +6,12 @@ import json
 import re
 from collections.abc import AsyncIterable, Mapping
 from copy import deepcopy
-from typing import Any, NoReturn, cast
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal, NoReturn, cast
 from urllib.parse import quote
 
 import httpx
+from pydantic import BaseModel, ValidationError
 
 from router_maestro.auth import ApiKeyCredential, AuthManager, AuthType
 from router_maestro.protocols import ConversionMode, WireProtocol
@@ -19,6 +21,7 @@ from router_maestro.providers.base import (
     ProviderError,
     ProviderFailureKind,
     ProviderFailureSignal,
+    RequestOptionError,
 )
 from router_maestro.providers.bindings import (
     AttemptRequestContext,
@@ -27,6 +30,7 @@ from router_maestro.providers.bindings import (
 )
 from router_maestro.providers.http_executor import SharedHttpExecutor
 from router_maestro.providers.openai_base import OpenAIChatProvider, _request_audit
+from router_maestro.providers.web_search import SearchResult, SearchResults, WebPage, WebQuery
 from router_maestro.routing.capabilities import Feature, Operation, ProviderCapabilities
 from router_maestro.routing.model_ref import ModelRef
 from router_maestro.routing.transport_policy import TransportPolicy
@@ -50,6 +54,7 @@ _DEEPSEEK_CONTEXT_OVERFLOW_MESSAGE = re.compile(
     r"Please reduce the length of the messages or completion\."
 )
 _MAX_DEEPSEEK_ERROR_BODY_BYTES = 64 * 1024
+_MAX_TOOL_RESPONSE_BYTES = 4 * 1024 * 1024
 
 _DEEPSEEK_BINDING_SPECS = {
     DEEPSEEK_ANTHROPIC_MESSAGES_BINDING: (
@@ -100,6 +105,7 @@ def _model_info(model_id: str) -> ModelInfo:
         Feature.VISION.value: vision,
         Feature.REASONING.value: True,
         Feature.FILES.value: vision,
+        "messages_web_search": True,
     }
     transports = {
         WireProtocol.ANTHROPIC_MESSAGES.value: True,
@@ -243,6 +249,76 @@ class DeepSeekProvider(OpenAIChatProvider):
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         }
+
+    async def _web_tool[T: BaseModel](
+        self, tool: Literal["search", "fetch"], body: dict[str, Any], schema: type[T]
+    ) -> T:
+        """Send only the retriever's fields to a fixed DeepSeek endpoint."""
+        label = f"DeepSeek {tool}"
+        try:
+            async with self._http_client_pool.stream(
+                "POST",
+                f"{self.base_url}/v1/tools/{tool}",
+                payload=body,
+                headers=self._get_headers(),
+                timeout=httpx.Timeout(30.0, connect=10.0),
+            ) as response:
+                response.raise_for_status()
+                data = bytearray()
+                async for block in response.aiter_bytes():
+                    if len(data) + len(block) > _MAX_TOOL_RESPONSE_BYTES:
+                        raise ProviderError(
+                            f"{label} response too large",
+                            status_code=502,
+                            kind=ProviderFailureKind.UPSTREAM_PROTOCOL,
+                            provider=self.name,
+                        )
+                    data.extend(block)
+                return schema.model_validate_json(data)
+        except httpx.HTTPStatusError as error:
+            self._raise_http_status_error(label, error, logger, provider=self.name)
+        except httpx.TimeoutException as error:
+            self._raise_timeout_error(label, error, logger, provider=self.name)
+        except httpx.HTTPError as error:
+            self._raise_http_error(label, error, logger, provider=self.name)
+        except ValidationError:
+            raise ProviderError(
+                f"{label} returned a malformed response",
+                status_code=502,
+                kind=ProviderFailureKind.UPSTREAM_PROTOCOL,
+                provider=self.name,
+            ) from None
+
+    @staticmethod
+    def _search_text(query: WebQuery) -> str:
+        parts = [query.text]
+        if query.allowed_domains:
+            sites = " OR ".join(f"site:{name}" for name in query.allowed_domains)
+            parts.append(f"({sites})" if len(query.allowed_domains) > 1 else sites)
+        parts.extend(f"-site:{name}" for name in query.blocked_domains)
+        if query.recency_days is not None:
+            after = datetime.now(UTC).date() - timedelta(days=query.recency_days)
+            parts.append(f"after:{after.isoformat()}")
+        text = " ".join(parts)
+        if len(text) > 10000:
+            raise RequestOptionError(
+                "Search query exceeds 10000 characters", parameter="search_query"
+            )
+        return text
+
+    def validate_web_query(self, query: WebQuery) -> None:
+        self._search_text(query)
+
+    async def search_web(self, query: WebQuery) -> list[SearchResult]:
+        response = await self._web_tool(
+            "search",
+            {"query": self._search_text(query), "count": query.count, "need_content": False},
+            SearchResults,
+        )
+        return response.results[: query.count]
+
+    async def fetch_page(self, url: str) -> WebPage:
+        return await self._web_tool("fetch", {"url": url}, WebPage)
 
     async def files_request(
         self,

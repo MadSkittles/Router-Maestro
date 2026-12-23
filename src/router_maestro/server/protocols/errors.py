@@ -43,6 +43,8 @@ def protocol_surface_for_path(path: str) -> ProtocolSurface | None:
         return "openai_responses"
     if path == "/api/openai" or path.startswith("/api/openai/"):
         return "openai_chat"
+    if path in {"/v1/tools/search", "/v1/tools/fetch"}:
+        return "openai_chat"
     if path == "/v1/messages" or path.startswith("/v1/messages/"):
         return "anthropic"
     if path == "/api/anthropic" or path.startswith("/api/anthropic/"):

@@ -56,6 +56,8 @@ from router_maestro.server.routes import (
     openai_responses_beta_router,
     responses_router,
 )
+from router_maestro.server.routes.web_search import SearchReferences
+from router_maestro.server.routes.web_search import router as web_search_router
 from router_maestro.utils import get_logger, setup_logging
 
 logger = get_logger("server")
@@ -206,6 +208,7 @@ def create_app(*, provider_registry: ProviderRegistry | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.http_metrics = create_http_metrics()
+    app.state.search_references = SearchReferences()
     app.state.runtime_config_repository = RuntimeConfigRepository()
     registry = provider_registry or default_provider_registry()
     app.state.provider_registry = registry
@@ -242,6 +245,7 @@ def create_app(*, provider_registry: ProviderRegistry | None = None) -> FastAPI:
     app.include_router(responses_router, dependencies=[Depends(verify_api_key)])
     app.include_router(openai_responses_beta_router, dependencies=[Depends(verify_api_key)])
     app.include_router(decisions_router, dependencies=[Depends(verify_api_key)])
+    app.include_router(web_search_router, dependencies=[Depends(verify_api_key)])
     app.include_router(anthropic_router, dependencies=[Depends(verify_api_key)])
     app.include_router(anthropic_beta_router, dependencies=[Depends(verify_api_key)])
     app.include_router(gemini_router, dependencies=[Depends(verify_api_key)])

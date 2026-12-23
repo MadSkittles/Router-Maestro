@@ -5,6 +5,23 @@ from typing import Any, Self
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from router_maestro.routing.model_ref import validate_provider_id
+
+WEB_SEARCH_DISABLED = "disabled"
+
+
+class SearchProviderInfo(BaseModel):
+    """Selectable provider metadata, never credentials or upstream URLs."""
+
+    id: str
+    display_name: str
+    supports_fetch: bool
+
+
+class SearchProviders(BaseModel):
+    providers: list[SearchProviderInfo]
+
+
 DEFAULT_AUTO_ROUTER_MODEL = "github-copilot/gpt-5.6-luna"
 DEFAULT_AUTO_TASK_MODELS = {
     "fast": "github-copilot/gpt-5.6-luna",
@@ -214,6 +231,16 @@ class PrioritiesConfig(BaseModel):
         description="anthropic-beta tokens to strip (supports trailing * wildcard)",
     )
     audit: AuditConfig = Field(default_factory=AuditConfig)
+    web_search: str = Field(
+        default=WEB_SEARCH_DISABLED,
+        description="Retrieval backend for Codex, Gemini and DSH standalone tools",
+    )
+
+    @field_validator("web_search")
+    @classmethod
+    def validate_search_provider_id(cls, value: str) -> str:
+        # A saved selection must survive temporary disconnection or plugin removal.
+        return validate_provider_id(value)
 
     @model_validator(mode="before")
     @classmethod

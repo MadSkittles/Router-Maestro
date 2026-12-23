@@ -13,6 +13,7 @@ from rich.prompt import Confirm, Prompt
 
 from router_maestro.cli.client_configs import IdStyle, get_client, list_clients
 from router_maestro.cli.client_configs.base import console
+from router_maestro.cli.client_configs.dsh_search import DshFetchMode, DshSearchMode
 
 app = typer.Typer(invoke_without_command=True)
 
@@ -57,9 +58,19 @@ def claude_code_config(id_style: Annotated[IdStyle | None, _ID_STYLE_OPT] = None
 
 
 @app.command(name="codex")
-def codex_config(id_style: Annotated[IdStyle | None, _ID_STYLE_OPT] = None) -> None:
+def codex_config(
+    id_style: Annotated[IdStyle | None, _ID_STYLE_OPT] = None,
+    web_search: Annotated[
+        bool | None,
+        typer.Option(
+            "--web-search/--no-web-search",
+            help="Enable native live search or disable web search in user-level Codex settings.",
+        ),
+    ] = None,
+) -> None:
     """Generate OpenAI Codex CLI config.toml for router-maestro."""
-    get_client("codex")().generate(id_style=id_style)
+    options = {"standalone_web_search": web_search} if web_search is not None else None
+    get_client("codex")().generate(id_style=id_style, user_options=options)
 
 
 @app.command(name="gemini")
@@ -69,9 +80,40 @@ def gemini_cli_config(id_style: Annotated[IdStyle | None, _ID_STYLE_OPT] = None)
 
 
 @app.command(name="dsh")
-def dsh_config(id_style: Annotated[IdStyle | None, _ID_STYLE_OPT] = None) -> None:
-    """Generate DeepSeek Harness settings.yaml for router-maestro."""
-    get_client("dsh")().generate(id_style=id_style)
+def dsh_config(
+    id_style: Annotated[IdStyle | None, _ID_STYLE_OPT] = None,
+    web_search: Annotated[
+        DshSearchMode | None,
+        typer.Option("--web-search", help="Configure only DSH search in the shared home patch."),
+    ] = None,
+    search_model: Annotated[
+        str | None,
+        typer.Option("--search-model", help="Qualified model for Messages search."),
+    ] = None,
+    web_fetch: Annotated[
+        DshFetchMode,
+        typer.Option("--web-fetch", help="Keep the current fetcher, read locally or use RM."),
+    ] = DshFetchMode.KEEP,
+    preview: Annotated[
+        bool, typer.Option("--preview", help="Show the search patch without writing files.")
+    ] = False,
+) -> None:
+    """Configure DSH search or generate the legacy model catalog."""
+    if web_search is None and (search_model or web_fetch != DshFetchMode.KEEP or preview):
+        raise typer.BadParameter("Select --web-search messages or --web-search standalone.")
+    if id_style is not None and web_search is not None:
+        raise typer.BadParameter("--id-style applies only to the legacy model catalog.")
+    if search_model is not None and web_search != DshSearchMode.MESSAGES:
+        raise typer.BadParameter("--search-model requires --web-search messages.")
+    options = None
+    if web_search is not None:
+        options = {
+            "mode": web_search,
+            "model": search_model,
+            "fetch": web_fetch,
+            "preview": preview,
+        }
+    get_client("dsh")().generate(id_style=id_style, user_options=options)
 
 
 # --- back-compat re-exports -------------------------------------------------

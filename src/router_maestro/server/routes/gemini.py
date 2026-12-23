@@ -53,6 +53,7 @@ from router_maestro.server.translation_gemini import (
     translate_openai_chunk_to_gemini,
     translate_openai_to_gemini,
 )
+from router_maestro.server.web_search import gemini_search, google_search_query
 from router_maestro.utils import get_logger
 from router_maestro.utils.async_iterators import close_async_iterator
 
@@ -121,6 +122,17 @@ async def _dispatch_gemini_generation(
     stream: bool,
 ):
     """Run Gemini generation through the shared protocol dispatcher."""
+    query = google_search_query(payload)
+    if query is not None:
+        search_result = await gemini_search(model_router, query)
+        if stream:
+
+            async def search_frame() -> AsyncGenerator[str]:
+                yield f"data: {json.dumps(search_result)}\r\n\r\n"
+
+            return sse_streaming_response(search_frame(), keepalive_frame=GEMINI_KEEPALIVE_FRAME)
+        return JSONResponse(content=search_result)
+
     pipeline = build_generation_pipeline(
         model_router,
         capsule_codec,

@@ -4,10 +4,10 @@ import json
 import logging
 import os
 import tempfile
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from pydantic import BaseModel, ValidationError
 
@@ -40,7 +40,20 @@ def _safe_provider_validation_location(location: tuple[str | int, ...]) -> str:
 
 
 def write_json_owner_only(path: Path, data: Any) -> None:
-    """Write JSON with owner-only permissions, atomically.
+    """Write JSON with owner-only permissions, atomically."""
+    with _atomic_writer(path) as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def write_text_owner_only(path: Path, content: str) -> None:
+    with _atomic_writer(path) as f:
+        f.write(content)
+
+
+@contextmanager
+def _atomic_writer(path: Path) -> Iterator[TextIO]:
+    """Write a configuration file with owner-only permissions, atomically.
 
     Writes to a temporary file in the same directory and renames it into place,
     so a crash mid-write cannot truncate or corrupt the destination file.
@@ -59,8 +72,7 @@ def write_json_owner_only(path: Path, data: Any) -> None:
             os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fdopen_took_fd = True
-            json.dump(data, f, indent=2, ensure_ascii=False)
-            f.write("\n")
+            yield f
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)

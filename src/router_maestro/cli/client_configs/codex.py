@@ -443,7 +443,31 @@ class CodexConfig(ClientConfig):
                 existing_config["model_providers"] = providers
             if not isinstance(providers, AbstractTable):
                 raise TypeError("model_providers must be a TOML table")
-            providers["router-maestro"] = _build_router_maestro_provider_table(openai_url)
+            provider = _build_router_maestro_provider_table(openai_url)
+            previous = providers.get("router-maestro")
+            search = ctx.extras.get("standalone_web_search")
+            if search is True:
+                existing_config["web_search"] = "live"
+                features = existing_config.setdefault("features", tomlkit.table())
+                if not isinstance(features, AbstractTable):
+                    raise TypeError("features must be a TOML table")
+                features["standalone_web_search"] = True
+                provider["supports_standalone_web_search"] = True
+            elif search is False:
+                existing_config["web_search"] = "disabled"
+                features = existing_config.get("features")
+                if isinstance(features, AbstractTable):
+                    features.pop("standalone_web_search", None)
+                provider["supports_standalone_web_search"] = False
+            elif (
+                isinstance(previous, AbstractTable)
+                and previous.get("base_url") == openai_url
+                and "supports_standalone_web_search" in previous
+            ):
+                provider["supports_standalone_web_search"] = previous[
+                    "supports_standalone_web_search"
+                ]
+            providers["router-maestro"] = provider
             if update_model_catalog and preview_only:
                 existing_config["model_catalog_json"] = str(catalog_path.resolve())
         else:

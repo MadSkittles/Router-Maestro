@@ -71,8 +71,10 @@ def test_admin_get_returns_complete_config_revision_and_etag(tmp_path):
         "guards",
         "beta_strip",
         "audit",
+        "web_search",
         "revision",
     }
+    assert body["web_search"] == "disabled"
     assert body["model_overrides"]["gpt-5"]["max_output_tokens"] == 8192
     assert body["beta_strip"] == ["prompt-caching-*"]
     assert body["audit"] == {"enabled": True, "trace_dir": "/tmp/traces"}

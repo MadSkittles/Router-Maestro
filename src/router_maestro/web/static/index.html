@@ -329,7 +329,9 @@
     }
 
     #rm-alias-add { margin-right: auto; color: var(--rm-cyan); }
-    #rm-alias-save { color: var(--rm-cyan); background: rgba(37, 217, 255, 0.08); }
+    #rm-alias-save, #rm-search-save { color: var(--rm-cyan); background: rgba(37, 217, 255, 0.08); }
+    #rm-search-editor { width: min(520px, calc(100vw - 24px)); }
+    .rm-search-provider { margin: 12px 16px 18px; }
 
     .rm-panel,
     .rm-right {
@@ -684,6 +686,14 @@
 
     .rm-field-wide {
       grid-column: 1 / -1;
+    }
+
+    #rm-dsh-help {
+      margin: 0;
+      color: var(--rm-dim);
+      font-size: 12px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
     }
 
     .rm-choice-meta {
@@ -1101,6 +1111,7 @@
               <div class="rm-latency" id="rm-latency">--</div>
             </div>
             <div class="rm-context-actions">
+              <button id="rm-search-open" type="button" aria-haspopup="dialog" disabled>WEB SEARCH</button>
               <button id="rm-alias-open" type="button" aria-haspopup="dialog" disabled>MODEL ALIASES</button>
               <button class="rm-key" id="rm-key-button" type="button" disabled>COPY KEY</button>
             </div>
@@ -1169,13 +1180,34 @@
                   <option value="dsh">DeepSeek Harness</option>
                 </select>
               </label>
-              <label>
+              <label id="rm-window-field">
                 <span class="rm-label">Context Window</span>
                 <select id="rm-window-select" disabled>
                   <option value="default">Select a model first</option>
                 </select>
               </label>
-              <label class="rm-field-wide">
+              <label id="rm-dsh-settings" hidden>
+                <span class="rm-label">DSH settings</span>
+                <select id="rm-dsh-search-mode">
+                  <option value="messages">Search via Messages</option>
+                  <option value="standalone">Search via RM provider</option>
+                  <option value="catalog">Model catalog (legacy)</option>
+                </select>
+              </label>
+              <label id="rm-dsh-search-model-field" class="rm-field-wide" hidden>
+                <span class="rm-label">Messages search model</span>
+                <select id="rm-dsh-search-model"></select>
+              </label>
+              <label id="rm-dsh-fetch-field" class="rm-field-wide" hidden>
+                <span class="rm-label">Page retrieval</span>
+                <select id="rm-dsh-fetch">
+                  <option value="keep">Keep current fetcher</option>
+                  <option value="http">Local HTTP</option>
+                  <option value="provider">Use RM provider</option>
+                </select>
+              </label>
+              <p id="rm-dsh-help" class="rm-field-wide" hidden></p>
+              <label class="rm-field-wide" id="rm-main-field">
                 <span class="rm-label">Main Model</span>
                 <select id="rm-main-model" disabled></select>
                 <span class="rm-choice-meta" id="rm-main-model-meta">--</span>
@@ -1210,6 +1242,16 @@
                   <span id="rm-catalog-state">YES</span>
                 </label>
               </div>
+
+              <label class="rm-field-wide" id="rm-codex-search" hidden>
+                <span class="rm-label">Codex web search</span>
+                <select id="rm-codex-search-mode">
+                  <option value="keep">Keep current setting</option>
+                  <option value="live">Live via Router-Maestro</option>
+                  <option value="disabled">Disable web search</option>
+                </select>
+                <span class="rm-label">Live search requires a provider in Web Search.</span>
+              </label>
 
               <div class="rm-auto-editor" id="rm-auto-routing" hidden>
                 <div class="rm-auto-editor-content">
@@ -1275,6 +1317,31 @@
     </section>
   </main>
 
+  <dialog class="rm-alias-editor" id="rm-search-editor" aria-labelledby="rm-search-title">
+    <form id="rm-search-form">
+      <header class="rm-panel-head">
+        <h2 id="rm-search-title">Web search</h2>
+        <span class="rm-count" id="rm-search-context"></span>
+      </header>
+      <p>Choose a connected provider for standalone search in Antigravity, Codex and DSH.
+        It receives search queries and page URLs and may charge for retrieval.
+        DSH searches through Anthropic Messages use the selected model separately.</p>
+      <label class="rm-search-provider">
+        <span class="rm-label">Search provider</span>
+        <select id="rm-search-provider" disabled>
+          <option value="disabled">Disabled</option>
+        </select>
+      </label>
+      <footer class="rm-alias-footer">
+        <output id="rm-search-status" aria-live="polite"></output>
+        <div class="rm-alias-actions">
+          <button type="button" id="rm-search-cancel">CANCEL</button>
+          <button type="submit" id="rm-search-save" disabled>SAVE SEARCH</button>
+        </div>
+      </footer>
+    </form>
+  </dialog>
+
   <dialog class="rm-alias-editor" id="rm-alias-editor" aria-labelledby="rm-alias-title">
     <form id="rm-alias-form">
       <header class="rm-panel-head">
@@ -1306,6 +1373,7 @@
         models: [],
         projects: [],
         selectedModel: null,
+        dshHome: "~/.dsh",
         requiresClaudeRoles: false,
         scope: "user",
         requestVersion: 0,
@@ -1319,6 +1387,14 @@
       var contextUrl = document.getElementById("rm-context-url");
       var latency = document.getElementById("rm-latency");
       var keyButton = document.getElementById("rm-key-button");
+      var searchOpen = document.getElementById("rm-search-open");
+      var searchEditor = document.getElementById("rm-search-editor");
+      var searchBackend = document.getElementById("rm-search-provider");
+      var searchSave = document.getElementById("rm-search-save");
+      var searchCancel = document.getElementById("rm-search-cancel");
+      var searchStatus = document.getElementById("rm-search-status");
+      var searchSnapshot = null;
+      var searchLoadVersion = 0;
       var aliasOpen = document.getElementById("rm-alias-open");
       var aliasEditor = document.getElementById("rm-alias-editor");
       var aliasList = document.getElementById("rm-alias-list");
@@ -1343,6 +1419,12 @@
       var prefixSetting = document.getElementById("rm-prefix-setting");
       var catalogUpdate = document.getElementById("rm-catalog-update");
       var catalogToggle = document.getElementById("rm-catalog-toggle");
+      var codexSearch = document.getElementById("rm-codex-search");
+      var codexSearchMode = document.getElementById("rm-codex-search-mode");
+      var dshMode = document.getElementById("rm-dsh-search-mode");
+      var dshModel = document.getElementById("rm-dsh-search-model");
+      var dshFetch = document.getElementById("rm-dsh-fetch");
+      var dshHelp = document.getElementById("rm-dsh-help");
       var catalogState = document.getElementById("rm-catalog-state");
       var autoRouting = document.getElementById("rm-auto-routing");
       var autoMode = document.getElementById("rm-auto-mode");
@@ -1700,7 +1782,7 @@
       }
 
       function syncAutoRouting() {
-        var visible = Boolean(state.selectedModel && state.selectedModel.virtual);
+        var visible = Boolean(!isDshSearch() && state.selectedModel && state.selectedModel.virtual);
         setAutoRoutingVisible(visible);
         if (visible) { loadAutoConfig(); }
       }
@@ -1963,12 +2045,23 @@
 
       function configureModels(catalog) {
         state.models = catalog.models || [];
+        var searchModels = catalog.messages_search_models || [];
+        var previous = dshModel.value;
+        clearElement(dshModel);
+        searchModels.forEach(function (id) {
+          dshModel.add(new Option(id, id, false, id === previous));
+        });
+        if (!searchModels.length) {
+          dshModel.add(new Option("No compatible model connected", ""));
+        }
+        dshModel.disabled = !searchModels.length;
         state.requiresClaudeRoles = Boolean(catalog.requires_claude_role_mappings);
         if (!state.models.length) {
           state.selectedModel = null;
           modelCount.textContent = "NO MODELS";
           showModelMessage("No models available", true);
           setCatalogControlsDisabled(true);
+          if (isDshSearch()) { schedulePreview(); }
           return;
         }
         var existing = state.selectedModel && modelByKey(state.selectedModel.key);
@@ -1990,6 +2083,12 @@
           return;
         }
         state.context = context;
+        searchLoadVersion += 1;
+        if (searchEditor.open) { searchEditor.close(); }
+        searchOpen.disabled = false;
+        codexSearchMode.value = "keep";
+        clearElement(dshModel);
+        dshFetch.value = "keep";
         state.requestVersion += 1;
         state.previewVersion += 1;
         if (state.previewTimer) {
@@ -2133,14 +2232,35 @@
 
       function updateTargetPlaceholder() {
         projectField.hidden = state.scope !== "project";
+        codexSearch.hidden = clientSelect.value !== "codex" || state.scope !== "user";
         modeLabel.textContent = state.scope === "user" ? "USER OVERRIDE" : "PROJECT OVERRIDE";
-        if (state.scope === "user") {
+        if (isDshSearch()) {
+          modeLabel.textContent = "SEARCH ONLY";
+          targetPath.textContent = state.dshHome + "/cordis.patch.yml";
+        } else if (state.scope === "user") {
           targetPath.textContent = userTargetFor(clientSelect.value);
         } else if (projectSelect.value) {
           targetPath.textContent = projectSelect.value + "/" + projectTargetFor(clientSelect.value);
         } else {
           targetPath.textContent = "Select or add a project";
         }
+      }
+
+      function isDshSearch() {
+        return clientSelect.value === "dsh" && dshMode.value !== "catalog";
+      }
+
+      function updateDshFields() {
+        var search = isDshSearch();
+        var messages = dshMode.value === "messages";
+        document.getElementById("rm-dsh-settings").hidden = clientSelect.value !== "dsh";
+        document.getElementById("rm-dsh-search-model-field").hidden = !search || !messages;
+        document.getElementById("rm-dsh-fetch-field").hidden = !search;
+        document.getElementById("rm-window-field").hidden = search;
+        document.getElementById("rm-main-field").hidden = search;
+        dshHelp.hidden = !search;
+        dshHelp.textContent = "Updates search for all DSH profiles. Your main models stay unchanged. " +
+          (messages ? "Search uses model tokens." : "Select the server provider in Web Search.");
       }
 
       function updateClientFields() {
@@ -2159,11 +2279,20 @@
         roleGrid.hidden = !(isClaude && state.requiresClaudeRoles);
         catalogUpdate.hidden = !isCodex;
         prefixSetting.hidden = isDsh;
+        updateDshFields();
         renderContextWindows();
         updateTargetPlaceholder();
       }
 
       function buildConfigRequest() {
+        if (isDshSearch()) {
+          return {
+            context: state.context.name, client: "dsh", level: "user",
+            dsh_search: dshMode.value,
+            dsh_search_model: dshMode.value === "messages" ? dshModel.value : null,
+            dsh_fetch: dshFetch.value
+          };
+        }
         var roles = {};
         if (!roleGrid.hidden) {
           document.querySelectorAll("[data-role]").forEach(function (select) {
@@ -2179,11 +2308,16 @@
           context_window: requestedContextWindow(),
           role_models: roles,
           keep_provider_prefix: clientSelect.value === "dsh" ? true : prefixToggle.checked,
-          update_model_catalog: catalogToggle.checked
+          update_model_catalog: catalogToggle.checked,
+          standalone_web_search: codexSearch.hidden || codexSearchMode.value === "keep"
+            ? null : codexSearchMode.value === "live"
         };
       }
 
       function canPreview() {
+        if (isDshSearch()) {
+          return Boolean(state.context && (dshMode.value !== "messages" || dshModel.value));
+        }
         return Boolean(
           state.context &&
           state.selectedModel &&
@@ -2193,7 +2327,9 @@
 
       async function updatePreview() {
         if (!canPreview()) {
-          preview.textContent = state.scope === "project"
+          preview.textContent = isDshSearch()
+            ? "Connect a Messages search model or choose Search via RM provider."
+            : state.scope === "project"
             ? "Select or add a project."
             : "Select a context and model.";
           applyButton.disabled = true;
@@ -2214,6 +2350,12 @@
             return;
           }
           updateTargetPlaceholder();
+          if (isDshSearch()) {
+            updateDshFields();
+            if (result.search_provider) {
+              dshHelp.textContent += " RM provider · " + result.search_provider;
+            }
+          }
           preview.textContent = result.content;
           applyButton.disabled = false;
           setStatus("READY // NO FILES MODIFIED", false);
@@ -2228,6 +2370,7 @@
       }
 
       function schedulePreview() {
+        state.previewVersion += 1;
         prefixState.textContent = prefixToggle.checked ? "YES" : "NO";
         catalogState.textContent = catalogToggle.checked ? "YES" : "NO";
         updateTargetPlaceholder();
@@ -2322,7 +2465,7 @@
           updateTargetPlaceholder();
           preview.textContent = result.content;
           setStatus(
-            result.model_catalog_error
+            isDshSearch() ? "DSH SEARCH CONFIGURED // ALL PROFILES" : result.model_catalog_error
               ? "CONFIG WRITTEN // MODEL CATALOG UPDATE FAILED"
               : (result.model_catalog_updated
               ? "CONFIG WRITTEN // MODEL CATALOG UPDATED"
@@ -2337,6 +2480,107 @@
           applyButton.disabled = false;
         }
       }
+
+      function searchPath() {
+        return "/api/contexts/" + encodeURIComponent(state.context.name) + "/web-search";
+      }
+
+      function canSaveSearch() {
+        if (!searchSnapshot) { return false; }
+        var selected = searchBackend.value;
+        var provider = searchSnapshot.providers.find(function (item) { return item.id === selected; });
+        var unavailable = selected !== "disabled" && !provider;
+        return !unavailable && selected !== searchSnapshot.web_search;
+      }
+
+      function updateSearchChoice() {
+        if (!searchSnapshot) { return; }
+        var selected = searchBackend.value;
+        var provider = searchSnapshot.providers.find(function (item) { return item.id === selected; });
+        var unavailable = selected !== "disabled" && !provider;
+        searchSave.disabled = !canSaveSearch();
+        searchStatus.classList.toggle("is-error", unavailable);
+        if (unavailable) {
+          searchStatus.textContent = "Saved provider unavailable. Reconnect it, choose another provider or disable search.";
+        } else if (!searchSnapshot.providers.length) {
+          searchStatus.textContent = "No connected search providers. Sign in on this server and reopen Web Search.";
+        } else if (provider && !provider.supports_fetch) {
+          searchStatus.textContent = "Search only. Opening pages and finding text on a page require Fetch support.";
+        } else {
+          searchStatus.textContent = "This setting applies to all clients of the selected server.";
+        }
+      }
+
+      searchBackend.addEventListener("change", updateSearchChoice);
+      searchOpen.addEventListener("click", async function () {
+        var current = ++searchLoadVersion;
+        searchSnapshot = null;
+        searchBackend.disabled = searchSave.disabled = true;
+        searchCancel.disabled = false;
+        searchBackend.replaceChildren(new Option("Disabled", "disabled"));
+        document.getElementById("rm-search-context").textContent = state.context.name;
+        searchStatus.classList.remove("is-error");
+        searchStatus.textContent = "Loading server settings…";
+        searchEditor.showModal();
+        try {
+          var settings = await api(searchPath());
+          if (!searchEditor.open || current !== searchLoadVersion) { return; }
+          searchSnapshot = settings;
+          settings.providers.forEach(function (provider) {
+            var tools = provider.supports_fetch ? "Search & Fetch" : "Search only";
+            searchBackend.add(new Option(provider.display_name + " · " + tools, provider.id));
+          });
+          if (settings.web_search !== "disabled" &&
+              !settings.providers.some(function (p) { return p.id === settings.web_search; })) {
+            var missing = new Option(settings.web_search + " · unavailable", settings.web_search);
+            missing.disabled = true;
+            searchBackend.add(missing);
+          }
+          searchBackend.value = settings.web_search;
+          searchBackend.disabled = false;
+          updateSearchChoice();
+        } catch (error) {
+          if (current !== searchLoadVersion) { return; }
+          searchStatus.classList.add("is-error");
+          searchStatus.textContent = error.message;
+        }
+      });
+
+      searchCancel.addEventListener("click", function () { searchEditor.close(); });
+      searchEditor.addEventListener("cancel", function (event) {
+        if (searchCancel.disabled) { event.preventDefault(); }
+      });
+      document.getElementById("rm-search-form").addEventListener("submit", async function (event) {
+        event.preventDefault();
+        if (!searchSnapshot || searchSave.disabled) { return; }
+        var current = searchLoadVersion;
+        searchBackend.disabled = searchSave.disabled = searchCancel.disabled = true;
+        try {
+          var saved = await api(searchPath(), {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ revision: searchSnapshot.revision, web_search: searchBackend.value })
+          });
+          if (current !== searchLoadVersion) { return; }
+          if (state.autoConfig && state.autoConfig.revision === searchSnapshot.revision) {
+            state.autoConfig.revision = saved.revision;
+          }
+          searchEditor.close();
+          if (isDshSearch()) { schedulePreview(); }
+          setStatus("WEB SEARCH // " + saved.web_search.toUpperCase(), false);
+        } catch (error) {
+          if (current !== searchLoadVersion) { return; }
+          searchStatus.classList.add("is-error");
+          searchStatus.textContent = error.message;
+        } finally {
+          if (current === searchLoadVersion) {
+            searchBackend.disabled = searchCancel.disabled = false;
+            if (searchEditor.open) {
+              searchSave.disabled = !canSaveSearch();
+            }
+          }
+        }
+      });
 
       aliasOpen.addEventListener("click", function () {
         aliasEditor.showModal();
@@ -2365,12 +2609,21 @@
 
       clientSelect.addEventListener("change", function () {
         updateClientFields();
+        syncAutoRouting();
         schedulePreview();
       });
 
+      dshMode.addEventListener("change", function () {
+        updateClientFields();
+        syncAutoRouting();
+        schedulePreview();
+      });
+      dshModel.addEventListener("change", schedulePreview);
+      dshFetch.addEventListener("change", schedulePreview);
       windowSelect.addEventListener("change", schedulePreview);
       prefixToggle.addEventListener("change", schedulePreview);
       catalogToggle.addEventListener("change", schedulePreview);
+      codexSearchMode.addEventListener("change", schedulePreview);
       projectSelect.addEventListener("change", function () {
         updateProjectMeta();
         schedulePreview();
@@ -2440,6 +2693,7 @@
       async function loadMeta() {
         try {
           var meta = await api("/api/meta");
+          if (meta.custom_dsh_home) { state.dshHome = "$DSH_HOME"; }
           document.getElementById("rm-version").textContent = "CLI v" + meta.version;
         } catch (_error) {
           document.getElementById("rm-version").textContent = "CLI UNKNOWN";

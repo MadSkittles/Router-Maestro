@@ -20,8 +20,10 @@ from router_maestro.web.service import (
     PortalModel,
     PortalModels,
     PortalProject,
+    PortalSearchSettings,
     PortalService,
     PortalServiceError,
+    PortalWebSearch,
 )
 
 
@@ -41,6 +43,7 @@ class PortalMeta(BaseModel):
     """Runtime metadata displayed by the local portal."""
 
     version: str
+    custom_dsh_home: bool
 
 
 def _portal_html() -> str:
@@ -111,7 +114,10 @@ def create_portal_app(service: PortalService | None = None) -> FastAPI:
 
     @app.get("/api/meta", response_model=PortalMeta)
     async def meta() -> PortalMeta:
-        return PortalMeta(version=__version__)
+        environment = app.state.portal_service.environment
+        return PortalMeta(
+            version=__version__, custom_dsh_home=bool(environment.get("DSH_HOME", "").strip())
+        )
 
     @app.get("/api/contexts/{context_name}/health", response_model=PortalHealth)
     async def health(context_name: str) -> PortalHealth:
@@ -134,6 +140,16 @@ def create_portal_app(service: PortalService | None = None) -> FastAPI:
     @app.put("/api/contexts/{context_name}/model-aliases", response_model=ModelAliases)
     async def update_model_aliases(context_name: str, request: ModelAliases) -> ModelAliases:
         return await app.state.portal_service.model_aliases(context_name, request)
+
+    @app.get("/api/contexts/{context_name}/web-search")
+    async def web_search(context_name: str) -> PortalSearchSettings:
+        return await app.state.portal_service.web_search(context_name)
+
+    @app.put("/api/contexts/{context_name}/web-search")
+    async def update_web_search(
+        context_name: str, request: PortalWebSearch
+    ) -> PortalSearchSettings:
+        return await app.state.portal_service.web_search(context_name, request)
 
     @app.get("/api/contexts/{context_name}/auto")
     async def auto_config(context_name: str) -> dict:

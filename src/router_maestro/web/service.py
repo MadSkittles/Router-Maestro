@@ -20,7 +20,12 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field
 
-from router_maestro.cli.client import ModelAliasError, request_model_aliases
+from router_maestro.cli.client import (
+    AdminClientError,
+    ModelAliasError,
+    request_model_aliases,
+    request_search_providers,
+)
 from router_maestro.cli.client_configs import get_client
 from router_maestro.cli.client_configs.base import (
     ContextWindowChoice,
@@ -37,8 +42,17 @@ from router_maestro.cli.client_configs.claude_code import (
     _context_option_uses_one_million_hint,
 )
 from router_maestro.cli.client_configs.dsh import redact_dsh_settings
+from router_maestro.cli.client_configs.dsh_search import (
+    DshFetchMode,
+    DshSearchMode,
+    check_search_backend,
+    configure_dsh_search,
+    dsh_search_path,
+    messages_search_models,
+)
 from router_maestro.config import PROJECTS_FILE, ContextConfig, ContextsConfig, load_contexts_config
 from router_maestro.config.contexts import ModelAliases
+from router_maestro.config.priorities import WEB_SEARCH_DISABLED, SearchProviderInfo
 from router_maestro.config.settings import write_json_owner_only
 
 PortalClient = Literal["claude-code", "codex", "gemini", "dsh"]
@@ -115,6 +129,7 @@ class PortalModels(BaseModel):
     """Context-scoped model catalog."""
 
     models: list[PortalModel] = Field(default_factory=list)
+    messages_search_models: list[str] = Field(default_factory=list)
     requires_claude_role_mappings: bool
 
 
@@ -133,11 +148,15 @@ class PortalConfigRequest(BaseModel):
     client: PortalClient
     level: PortalLevel = "user"
     project_path: str | None = None
-    main_model: str
+    main_model: str = ""
     context_window: ContextWindowChoice = ContextWindowChoice.DEFAULT
     role_models: dict[str, str] = Field(default_factory=dict)
     keep_provider_prefix: bool = True
     update_model_catalog: bool = True
+    standalone_web_search: bool | None = None
+    dsh_search: DshSearchMode | None = None
+    dsh_search_model: str | None = None
+    dsh_fetch: DshFetchMode = DshFetchMode.KEEP
 
 
 class PortalConfigResult(BaseModel):
@@ -149,6 +168,18 @@ class PortalConfigResult(BaseModel):
     model_catalog_path: str | None = None
     model_catalog_updated: bool = False
     model_catalog_error: str | None = None
+    search_provider: str | None = None
+
+
+class PortalWebSearch(BaseModel):
+    """Opt in to paid search for the clients of a single deployment."""
+
+    revision: str
+    web_search: str
+
+
+class PortalSearchSettings(PortalWebSearch):
+    providers: list[SearchProviderInfo]
 
 
 class PortalAutoConfigRequest(BaseModel):
@@ -305,8 +336,8 @@ class PortalService:
         except ModelAliasError as error:
             raise PortalServiceError(error.status_code, str(error)) from error
 
-    async def get_auto_config(self, name: str) -> dict[str, Any]:
-        """Return the selected server's revisioned Auto configuration."""
+    async def _runtime_config(self, name: str) -> dict[str, Any]:
+        """Return the selected server's revisioned configuration."""
         context = self.get_context(name)
         try:
             async with self._http_client(10.0) as client:
@@ -317,16 +348,51 @@ class PortalService:
             response.raise_for_status()
             payload = response.json()
         except (httpx.HTTPError, ValueError) as error:
-            raise PortalServiceError(502, f"Context '{name}' Auto config is unavailable") from error
+            raise PortalServiceError(502, f"Context '{name}' config is unavailable") from error
         if not isinstance(payload, dict) or not isinstance(payload.get("revision"), str):
-            raise PortalServiceError(502, f"Context '{name}' returned an invalid Auto config")
+            raise PortalServiceError(502, f"Context '{name}' returned an invalid config")
         return payload
+
+    async def get_auto_config(self, name: str) -> dict[str, Any]:
+        return await self._runtime_config(name)
+
+    async def web_search(
+        self, name: str, edit: PortalWebSearch | None = None
+    ) -> PortalSearchSettings:
+        current = await self._runtime_config(name)
+        if "web_search" not in current:
+            raise PortalServiceError(404, "Update this server to manage web search.")
+        if edit is not None and current["revision"] != edit.revision:
+            raise PortalServiceError(409, "Server settings changed. Reopen web search.")
+        context = self.get_context(name)
+        try:
+            async with self._http_client(10.0) as client:
+                providers = await request_search_providers(
+                    client, context.endpoint, self._headers(context)
+                )
+        except AdminClientError as error:
+            raise PortalServiceError(502, str(error)) from error
+        if edit is not None:
+            if edit.web_search != WEB_SEARCH_DISABLED and not any(
+                provider.id == edit.web_search for provider in providers
+            ):
+                raise PortalServiceError(422, "Select a connected search provider or disabled.")
+            current["web_search"] = edit.web_search
+            current = await self._patch_runtime(name, current)
+        if (
+            not isinstance(current.get("web_search"), str)
+            or not isinstance(current.get("revision"), str)
+            or (edit is not None and current["web_search"] != edit.web_search)
+        ):
+            raise PortalServiceError(502, "Invalid web search configuration")
+        return PortalSearchSettings(
+            revision=current["revision"], web_search=current["web_search"], providers=providers
+        )
 
     async def update_auto_config(
         self, name: str, request: PortalAutoConfigRequest
     ) -> dict[str, Any]:
         """CAS-update only the Auto profile while preserving all other runtime settings."""
-        context = self.get_context(name)
         current = await self.get_auto_config(name)
         if current["revision"] != request.revision:
             raise PortalServiceError(409, "Runtime configuration changed; reload Auto settings")
@@ -341,23 +407,29 @@ class PortalService:
                 "task_models": request.task_models or task_router.get("task_models", {}),
             },
         }
+        return await self._patch_runtime(name, {**replacement, "revision": request.revision})
+
+    async def _patch_runtime(self, name: str, replacement: dict[str, Any]) -> dict[str, Any]:
+        context = self.get_context(name)
         try:
             async with self._http_client(20.0) as client:
                 response = await client.patch(
                     f"{context.endpoint.rstrip('/')}/api/admin/priorities",
                     headers=self._headers(context),
-                    json={**replacement, "revision": request.revision},
+                    json=replacement,
                 )
             if response.status_code == 409:
-                raise PortalServiceError(409, "Runtime configuration changed; reload Auto settings")
+                raise PortalServiceError(409, "Server settings changed. Reload and retry.")
+            if response.status_code == 422:
+                raise PortalServiceError(422, "Server settings are invalid. Reload and retry.")
             response.raise_for_status()
             payload = response.json()
         except PortalServiceError:
             raise
         except (httpx.HTTPError, ValueError) as error:
-            raise PortalServiceError(502, f"Context '{name}' Auto config update failed") from error
-        if not isinstance(payload, dict):
-            raise PortalServiceError(502, f"Context '{name}' returned an invalid Auto config")
+            raise PortalServiceError(502, f"Context '{name}' config update failed") from error
+        if not isinstance(payload, dict) or not isinstance(payload.get("revision"), str):
+            raise PortalServiceError(502, f"Context '{name}' returned an invalid config")
         self._model_cache.pop(name, None)
         return payload
 
@@ -466,6 +538,7 @@ class PortalService:
         ]
         return PortalModels(
             models=models,
+            messages_search_models=messages_search_models(raw_models),
             requires_claude_role_mappings=not _catalog_has_claude_model(raw_models),
         )
 
@@ -673,6 +746,19 @@ class PortalService:
         return canonical
 
     def _target_path(self, request: PortalConfigRequest) -> Path:
+        if (
+            request.dsh_search is not None
+            or request.dsh_search_model is not None
+            or request.dsh_fetch != DshFetchMode.KEEP
+        ):
+            if (
+                request.client != "dsh"
+                or request.level != "user"
+                or request.dsh_search is None
+                or request.standalone_web_search is not None
+            ):
+                raise PortalServiceError(400, "Choose a user-level DSH search mode.")
+            return dsh_search_path(self.home, self.environment)
         user_paths = {
             "claude-code": self.home / ".claude" / "settings.json",
             "codex": self.home / ".codex" / "config.toml",
@@ -800,6 +886,10 @@ class PortalService:
         id_style = IdStyle.QUALIFIED if request.keep_provider_prefix else IdStyle.BARE
         client = get_client(request.client)()
         context = self.get_context(request.context)
+        if request.standalone_web_search is not None and (
+            request.client != "codex" or request.level != "user"
+        ):
+            raise PortalServiceError(400, "Codex web search requires user-level configuration.")
         if request.client == "codex" and request.level == "project":
             self._validate_codex_project_context(context)
         generation = GenerateContext(
@@ -810,6 +900,7 @@ class PortalService:
                 "target_path": str(target_path),
                 "source_path": str(target_path),
                 "update_model_catalog": request.update_model_catalog,
+                "standalone_web_search": request.standalone_web_search,
                 "model_catalog_path": str(self.home / ".codex" / "router-maestro-models.json"),
             },
             endpoint=context.endpoint,
@@ -912,15 +1003,57 @@ class PortalService:
             ),
         )
 
+    async def _dsh_search_config(
+        self, request: PortalConfigRequest, path: Path, *, apply: bool
+    ) -> PortalConfigResult:
+        mode = request.dsh_search
+        assert mode is not None
+        context = self.get_context(request.context)
+        model = request.dsh_search_model
+        if mode == DshSearchMode.MESSAGES:
+            catalog = await self._load_raw_models(request.context, force_refresh=apply)
+            if not model or model not in messages_search_models(catalog):
+                raise PortalServiceError(400, "Choose a Messages search model in this context.")
+        provider = None
+        try:
+            if mode == DshSearchMode.STANDALONE or request.dsh_fetch == DshFetchMode.PROVIDER:
+                settings = await self.web_search(request.context)
+                provider = check_search_backend(
+                    settings.web_search, settings.providers, request.dsh_fetch
+                )
+            result = await asyncio.to_thread(
+                configure_dsh_search,
+                path,
+                endpoint=context.endpoint,
+                mode=mode,
+                model=model,
+                fetch=request.dsh_fetch,
+                apply=apply,
+            )
+        except ValueError as error:
+            raise PortalServiceError(400, str(error)) from error
+        except OSError as error:
+            raise PortalServiceError(500, "Could not access the DSH home patch.") from error
+        return PortalConfigResult(
+            target_path=str(path),
+            content=result.preview,
+            backup_path=str(result.backup) if result.backup else None,
+            search_provider=provider.display_name if provider else None,
+        )
+
     async def preview_config(self, request: PortalConfigRequest) -> PortalConfigResult:
         """Render the exact config change without touching the destination."""
         target = self._target_path(request)
+        if request.dsh_search is not None:
+            return await self._dsh_search_config(request, target, apply=False)
         raw_models = await self._load_raw_models(request.context)
         return await asyncio.to_thread(self._preview_sync, request, raw_models, target)
 
     async def apply_config(self, request: PortalConfigRequest) -> PortalConfigResult:
         """Back up and write one selected client configuration."""
         target = self._target_path(request)
+        if request.dsh_search is not None:
+            return await self._dsh_search_config(request, target, apply=True)
         raw_models = await self._load_raw_models(
             request.context,
             force_refresh=(

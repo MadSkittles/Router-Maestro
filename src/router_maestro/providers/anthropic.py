@@ -597,6 +597,8 @@ class AnthropicProvider(BaseProvider):
                 max_context_window_tokens=200000,
                 max_output_tokens=16384,
                 supports_thinking=True,
+                operation_capabilities={Operation.NATIVE_ANTHROPIC.value: True},
+                feature_capabilities={"messages_web_search": True},
             ),
             ModelInfo(
                 id="claude-3-5-sonnet-20241022",
@@ -604,6 +606,8 @@ class AnthropicProvider(BaseProvider):
                 provider=self.name,
                 max_context_window_tokens=200000,
                 max_output_tokens=8192,
+                operation_capabilities={Operation.NATIVE_ANTHROPIC.value: True},
+                feature_capabilities={"messages_web_search": True},
             ),
             ModelInfo(
                 id="claude-3-5-haiku-20241022",
@@ -611,6 +615,8 @@ class AnthropicProvider(BaseProvider):
                 provider=self.name,
                 max_context_window_tokens=200000,
                 max_output_tokens=8192,
+                operation_capabilities={Operation.NATIVE_ANTHROPIC.value: True},
+                feature_capabilities={"messages_web_search": True},
             ),
             ModelInfo(
                 id="claude-3-opus-20240229",
@@ -618,6 +624,8 @@ class AnthropicProvider(BaseProvider):
                 provider=self.name,
                 max_context_window_tokens=200000,
                 max_output_tokens=4096,
+                operation_capabilities={Operation.NATIVE_ANTHROPIC.value: True},
+                feature_capabilities={"messages_web_search": False},
             ),
         ]
 
