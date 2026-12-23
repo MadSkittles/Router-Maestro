@@ -1552,3 +1552,44 @@ class TestOfficialIdStyleEndToEnd:
         with open(home / ".codex" / "config.toml", "rb") as f:
             data = tomllib.load(f)
         assert data["model"] == "claude-opus-4.6"
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_codex_native_web_search_is_opt_in_user_setting(tmp_path, monkeypatch, existing):
+    home, _ = _setup_codex_env(monkeypatch, tmp_path, level_choice="1", update_catalog=False)
+    target = home / ".codex" / "config.toml"
+    if existing:
+        target.parent.mkdir(parents=True)
+        target.write_text(
+            'web_search = "disabled"\n[features]\nother_feature = true\n'
+            '[model_providers.extra]\nname = "Extra"\n'
+        )
+    cli_config.codex_config(id_style=IdStyle.QUALIFIED, web_search=True)
+    cfg = tomllib.loads(target.read_text())
+    assert cfg["web_search"] == "live"
+    assert cfg["features"]["standalone_web_search"] is True
+    provider = cfg["model_providers"]["router-maestro"]
+    assert provider["supports_standalone_web_search"] is True
+    assert provider["wire_api"] == "responses"
+    if existing:
+        assert cfg["features"]["other_feature"] is True
+        assert cfg["model_providers"]["extra"]["name"] == "Extra"
+    for mode in (None, False):
+        monkeypatch.setattr(cli_config.Prompt, "ask", lambda *args, **kwargs: "1")
+        cli_config.codex_config(id_style=IdStyle.QUALIFIED, web_search=mode)
+        cfg = tomllib.loads(target.read_text())
+        assert cfg["web_search"] == ("live" if mode is None else "disabled")
+        assert cfg["features"].get("standalone_web_search", False) is (mode is None)
+        assert cfg["model_providers"]["router-maestro"]["supports_standalone_web_search"] is (
+            mode is None
+        )
+
+
+def test_codex_search_cannot_be_enabled_at_project_scope(tmp_path, monkeypatch):
+    from typer import BadParameter
+
+    home, cwd = _setup_codex_env(monkeypatch, tmp_path, level_choice="2")
+    with pytest.raises(BadParameter, match="user scope"):
+        cli_config.codex_config(id_style=IdStyle.QUALIFIED, web_search=True)
+    for folder in (home, cwd):
+        assert not (folder / ".codex" / "config.toml").exists()

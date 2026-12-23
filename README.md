@@ -31,6 +31,9 @@ the same catalog through its native API surface.
   tool calls/results, structured output, usage, terminal outcomes, and
   reasoning continuation across supported protocol boundaries. Live catalog
   metadata advertises context choices such as `272K / 1M` to clients.
+- **[Native web search](#native-web-search).** Antigravity, Codex, and DeepSeek
+  Harness can share a search provider while keeping their own conversation
+  models. Choose the provider once per server in the CLI or Web portal.
 - **A real Auto model.** The virtual `router-maestro` model can classify work
   into Fast, General, Coding, or Deep Reasoning tasks, or follow a strict
   priority chain. Capability and context-window filtering happen before the
@@ -50,7 +53,7 @@ the same catalog through its native API surface.
 | --- | --- | --- |
 | Claude Code / Anthropic SDK | Anthropic Messages | Yes, including Responses-only GPT models |
 | OpenAI Codex / OpenAI SDK | OpenAI Responses | Yes, including Claude, Gemini, Grok, and MAI |
-| DeepSeek Harness (DSH) | OpenAI Responses | Yes, with generated context and reasoning metadata |
+| DeepSeek Harness (DSH) | OpenAI Responses or native DeepSeek Messages | Yes, via the [Router-Maestro Responses provider](docs/configuration.md#deepseek-harness-dsh) |
 | OpenAI-compatible clients | Chat Completions | Yes, subject to feature representability |
 | Gemini CLI / Gemini SDK | Gemini `generateContent` | Yes, across available upstream transports |
 
@@ -61,7 +64,7 @@ the same catalog through its native API surface.
 | GitHub Copilot | OAuth device flow | Messages, Chat, Responses as advertised by each model |
 | OpenAI | API key | Chat Completions and native Responses |
 | Anthropic | API key | Anthropic Messages |
-| DeepSeek | API key | Native Messages, Chat, Responses, and Files; Gemini converts to Chat |
+| DeepSeek | API key | Messages, Chat, Responses, Files, Search and Fetch. Gemini converts to Chat |
 | Custom OpenAI-compatible | API key, environment key, or explicit anonymous mode | Chat Completions; optional native Responses |
 
 Unsupported cross-protocol fields fail explicitly before provider I/O rather
@@ -128,9 +131,9 @@ router-maestro config dsh
 The wizard reads the active server's live model catalog, lets you choose the
 model and context window, and previews or backs up the target configuration.
 For Codex it can also refresh `router-maestro-models.json`, so custom model
-metadata is available when the next Codex session starts. DSH configuration
-updates its Router-Maestro provider catalog in `~/.dsh/settings.yaml` while
-preserving unrelated Harness settings.
+metadata is available when the next Codex session starts. For DSH, the wizard
+offers [search settings for all profiles](docs/configuration.md#dsh-search)
+and a separate legacy model catalog generator.
 
 Verify the server and catalog:
 
@@ -147,6 +150,67 @@ prompts that can be pasted directly into an AI coding agent.
 To delegate the work, start at
 [AI-assisted deployment](docs/deployment.md#ai-assisted-deployment) or
 [AI-assisted client configuration](docs/configuration.md#ai-assisted-client-configuration).
+
+## Native web search
+
+**Standalone search is off by default.** Each server has its own setting.
+Enabling it lets authenticated clients send search queries and page URLs to
+the selected provider. The provider may charge for searches and page reads.
+
+### Choose a search provider
+
+DeepSeek is the first bundled search provider. Skip login if it is already
+connected. Run `model web-search` to see the current selection and available
+providers, then use `--select` to choose one.
+
+```bash
+router-maestro context current
+router-maestro auth login deepseek
+router-maestro model web-search
+router-maestro model web-search --select
+```
+
+In `router-maestro web`, choose a context and open **Web Search → Search
+provider**. The picker lists connected providers and shows whether each can
+also fetch pages. Click **Save Search** to apply the choice to new requests.
+If the provider disconnects, standalone searches return HTTP 503 until you
+reconnect it or select another provider.
+
+For scripts, use `router-maestro model web-search deepseek` to select DeepSeek
+or `router-maestro model web-search disabled` to turn off standalone search.
+
+### Configure the client
+
+| Client | Setup |
+| --- | --- |
+| Antigravity | Use `<server>/api/gemini` as the Gemini base URL. The built-in `search_web` tool returns excerpts and citations. |
+| Codex | Run `router-maestro config codex --web-search`, choose **User**, and restart Codex. Its experimental `web.run` tool requires Fetch support to open pages or find text. |
+| DeepSeek Harness (DSH) | Open **User → DeepSeek Harness → DSH settings** in the portal, or preview one of the modes below. |
+
+**DSH · Search via RM provider** follows the server's selection. This example
+also sends page reads to that provider, so choose one with Fetch support.
+
+```bash
+router-maestro config dsh --web-search standalone --web-fetch provider --preview
+```
+
+**DSH · Search via Messages** uses an auxiliary model. Here DeepSeek Flash
+runs the search through Anthropic Messages and the conversation model receives
+the sources. This uses Flash tokens and works even when standalone search is off.
+
+```bash
+router-maestro config dsh --web-search messages --search-model deepseek/deepseek-flash --preview
+```
+
+Both modes keep the main model and use `ROUTER_MAESTRO_API_KEY`. Page reads
+are configured separately. Use `--web-fetch http` for local reads or omit
+the flag to keep the current fetcher. Remove `--preview` to apply one mode
+across profiles. Router-Maestro backs up the shared patch before changing it
+(default path `~/.dsh/cordis.patch.yml`).
+
+See [client settings and billing](docs/configuration.md#native-web-search),
+[search API formats](docs/api-translation.md#native-web-search), and
+[adding a search provider](docs/provider-plugins.md#standalone-search-and-page-retrieval).
 
 ## Model aliases
 

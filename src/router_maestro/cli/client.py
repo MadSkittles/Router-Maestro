@@ -9,6 +9,7 @@ import httpx
 from router_maestro.auth.discovery import ProviderAuthDefinition
 from router_maestro.config import load_contexts_config
 from router_maestro.config.contexts import ModelAliases
+from router_maestro.config.priorities import SearchProviderInfo, SearchProviders
 
 
 class AdminClientError(Exception):
@@ -41,6 +42,22 @@ class ModelAliasError(AdminClientError):
     def __init__(self, status_code: int, message: str) -> None:
         self.status_code = status_code
         super().__init__(message)
+
+
+async def request_search_providers(
+    client: httpx.AsyncClient, endpoint: str, headers: dict[str, str]
+) -> list[SearchProviderInfo]:
+    """Use the selected server's live provider list in both configuration clients."""
+    try:
+        response = await client.get(
+            f"{endpoint.rstrip('/')}/api/admin/web-search/providers", headers=headers
+        )
+        if response.status_code == 404:
+            raise AdminClientError("Update this Router-Maestro server to manage web search.")
+        response.raise_for_status()
+        return SearchProviders.model_validate_json(response.content).providers
+    except (httpx.HTTPError, ValueError) as error:
+        raise AdminClientError("Could not load connected web search providers.") from error
 
 
 def _response_detail(response: httpx.Response) -> str | None:
@@ -308,6 +325,10 @@ class AdminClient:
         """Get the complete versioned runtime configuration."""
         return await self.get_priorities()
 
+    async def list_search_providers(self) -> list[SearchProviderInfo]:
+        async with httpx.AsyncClient() as client:
+            return await request_search_providers(client, self.endpoint, self._get_headers())
+
     async def patch_runtime_config(self, *, config: dict, revision: str) -> dict:
         """Replace runtime configuration when revision is still current."""
         try:
@@ -325,6 +346,8 @@ class AdminClient:
                     except (TypeError, ValueError):
                         pass
                     raise AdminConfigConflictError(current_revision)
+                if response.status_code == 422:
+                    raise AdminClientError(_response_detail(response) or "Invalid runtime config")
                 response.raise_for_status()
                 return response.json()
         except AdminConfigConflictError:

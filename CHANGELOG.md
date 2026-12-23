@@ -4,6 +4,22 @@ All notable changes to Router-Maestro are documented here.
 
 ---
 
+## v0.9.24 (2026-12-23)
+
+### Added
+
+- [Native web search](docs/configuration.md#native-web-search) with a provider
+  picker in the CLI and Web portal. Connected providers advertise search and
+  optional page retrieval. DeepSeek is the first bundled implementation.
+  Antigravity receives cited excerpts from its standalone
+  Gemini search request. Codex can search, open pages and find text using its
+  standalone Alpha Search endpoint. DeepSeek Harness can search and fetch
+  pages under `/api/anthropic/v1/tools` or `/v1/tools`. The standalone backend
+  defaults to disabled and can be configured per server.
+- Generate [DSH search settings](docs/configuration.md#dsh-search) for all
+  profiles from the CLI or Web portal. Choose standalone search or an
+  Anthropic Messages search model and configure page retrieval separately.
+
 ## v0.9.23 (2026-12-23)
 
 ### Fixed

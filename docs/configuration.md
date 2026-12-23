@@ -194,6 +194,144 @@ For automation, authenticated `GET /api/admin/model-aliases` returns
 with the complete replacement table. A stale revision returns HTTP 409.
 Reload before reapplying the edit. Invalid mappings return HTTP 422.
 
+## Native web search
+
+Antigravity, Codex and DeepSeek Harness (DSH) can share one standalone search
+provider per server. Retrieval is disabled by default. The provider owns its
+credentials. Clients authenticate with the Router-Maestro key.
+For DSH's model-based search, go directly to [DSH search](#dsh-search).
+
+### Enable standalone retrieval
+
+Check the active context first. The change applies to every authenticated
+client of that server. Login makes a provider available for selection.
+DeepSeek is currently the bundled search provider. Skip login if connected.
+
+```bash
+router-maestro context current
+router-maestro auth list
+router-maestro auth login deepseek
+router-maestro model web-search
+router-maestro model web-search --select
+```
+
+In the portal, select a context and open **Web Search → Search provider**.
+Choose a provider and click **Save Search**. Both interfaces read the
+selected server's authenticated `GET /api/admin/web-search/providers`.
+This lists connected providers with search support and indicates which can
+also fetch pages. Connection reflects the provider's authentication state.
+Listing the choices does not issue a billable probe.
+
+For scripts, pass the provider ID directly, for example
+`router-maestro model web-search deepseek`. The server stores
+`"web_search": "deepseek"` in its revisioned `priorities.json`. New requests
+use the selected provider immediately. Use `router-maestro model web-search disabled`
+to turn it off. An older server needs an upgrade to offer this setting.
+
+If the selected provider disconnects, the saved ID is marked unavailable
+and requests return HTTP 503. Reconnect it or explicitly switch providers.
+Changes to unrelated settings preserve the saved ID. A stale configuration
+revision returns HTTP 409. Reopen the editor to load the latest settings.
+
+### Antigravity
+
+Keep the Gemini base URL at `<context endpoint>/api/gemini`. Antigravity CLI
+1.6.1 issues a separate `generateContent` request for `search_web` with one
+text query and `tools: [{"googleSearch": {}}]`. The server returns excerpts
+and citation metadata. Antigravity formats the sources and hands them back
+to the conversation model. Title generation still uses normal model routing
+and the configured Flash Lite alias.
+
+### Codex
+
+Use `router-maestro config codex --web-search` and choose **User** scope, or
+select **User → Codex → Codex web search → Live via Router-Maestro** in the
+portal and apply the configuration. Restart Codex to load the change. The
+[standalone feature](https://developers.openai.com/codex/config-advanced/)
+is experimental. It was tested locally with Codex CLI 0.179.0.
+
+To keep other client settings unchanged, the same three values can be merged
+into the existing user `~/.codex/config.toml`. Place the first key before any
+section and merge the last key into the active provider's existing table.
+
+```toml
+web_search = "live"
+
+[features]
+standalone_web_search = true
+
+[model_providers.router-maestro]
+supports_standalone_web_search = true
+```
+
+The provider still uses `<context endpoint>/api/openai/v1`. If your provider
+has a different name, use that name in the last section. The first two settings
+have user scope. Run `router-maestro config codex --no-web-search` to disable
+Codex search. Omitting both flags preserves the existing search choice for the
+same endpoint. The server refuses to turn cached or indexed searches into
+live requests. This integration does not emulate Responses-hosted `web_search`.
+
+### DSH search
+
+For DSH 0.3.0-rc.1, select **User → DeepSeek Harness → DSH settings** in
+the portal. The CLI offers the same choices under `router-maestro config dsh`.
+Search settings apply across profiles. They leave the conversation model,
+catalog and MCP configuration intact.
+
+| Web choice | CLI mode | How a search runs |
+| --- | --- | --- |
+| Search via Messages | `--web-search messages` | An auxiliary model runs `web_search_20250305` at `/api/anthropic/v1/messages`. It uses model tokens and works with standalone retrieval off. |
+| Search via RM provider | `--web-search standalone` | DSH sends a query to `/api/anthropic/v1/tools/search`. The server uses its selected provider. |
+
+Preview either mode with the active context. Omit `--preview` to apply it.
+
+```bash
+router-maestro config dsh --web-search messages --search-model deepseek/deepseek-flash --preview
+router-maestro config dsh --web-search standalone --web-fetch provider --preview
+```
+
+For Messages, select a model in the active server's catalog. The picker
+prefers models advertising server-side search. Older catalogs only advertise
+Messages support, so verify that the selected model supports the search
+tool. For scripts, specify the provider-qualified `--search-model`.
+
+**Page retrieval** is independent. `--web-fetch keep` preserves the home
+patch's fetcher and defaults to local HTTP when absent. Choose `http` to
+force local reads or `provider` to route them to `/api/anthropic/v1/tools/fetch`.
+Standalone search and provider fetch check the selected server's connected
+provider before writing. Enable these in [Web Search](#enable-standalone-retrieval).
+
+Both clients merge the tool entries in `$DSH_HOME/cordis.patch.yml`
+(default `~/.dsh/cordis.patch.yml`) and back up an existing file before a
+change. Previews show only managed fields. Make `ROUTER_MAESTRO_API_KEY`
+available to DSH. No secret is embedded in the patch. Start a fresh DSH
+process for profiles that load settings only at startup.
+
+The IDs `deepseek-search-api` and `deepseek-fetch-api` identify the DSH
+plugins. Their URLs point to the selected RM instance. Switching the
+server's provider needs no client rewrite. RM sets `sendOriginalQuestion`
+to `false` for standalone search. DSH's native Auto mode behaves differently.
+It chooses Messages for `deepseek-official` and `deepseek-account`, and
+generally uses `/v1/tools/search` on the API key deployment for other routes.
+
+### Data and cost
+
+- For standalone retrieval, the provider receives the query with any domain and
+  date operators, or the URL of a page to retrieve. Router-Maestro omits
+  Codex's conversation input, location and session ID, Antigravity's system
+  instruction and DSH's optional `ori_question`. A query or URL can itself
+  contain sensitive data. The conversation model sees the results.
+- DeepSeek [lists](https://api-docs.deepseek.com/guides/search/#billing)
+  both standalone APIs at USD 0.75 per 1,000 successful requests returning
+  results. Each different query can incur a Search charge. Opening or finding
+  text in a page can incur a Fetch charge. Duplicate queries and page reads
+  within one Codex request are coalesced. The normal conversation model has
+  its own usage costs.
+- The server supports text search, opening pages and literal find. It does not
+  implement image queries, PDF screenshots or numbered link clicks. See
+  [native tool translation](api-translation.md#native-web-search) for request
+  limits, source references and errors.
+
 ## Configure a Client with the CLI
 
 Run one of the interactive wizards:
@@ -345,12 +483,14 @@ Current CLI and Web configuration already generate stable paths. Gemini's
 
 ### DeepSeek Harness (DSH)
 
-DSH configuration targets only `~/.dsh/settings.yaml`; DSH does not currently
-load a project-level settings file. The CLI and Web Portal preserve unrelated
-top-level settings and replace only:
+Use [DSH search](#dsh-search) to configure tools in the shared home patch.
+The **Model catalog (legacy)** option still targets `~/.dsh/settings.yaml`.
+DSH 0.3.0-rc.1 uses profile patches for model settings. For that version,
+configure the active profile in DSH or merge the model settings into its
+`cordis.patch.yml`. The legacy catalog generator updates two sections.
 
 - `llm-pi-ai.providers.router-maestro`, containing the current context's full
-  model catalog; and
+  model catalog
 - `agent-default-model`, containing the selected Router-Maestro model.
 
 The generated provider uses `api: openai-responses`, the stable
@@ -380,27 +520,32 @@ First save the DeepSeek upstream key on the Router-Maestro server:
 router-maestro auth login deepseek
 ```
 
-Then edit DSH's `DeepSeek` (`deepseek-official`) provider and set:
+The native `deepseek-official` adapter in DSH 0.3.0-rc.1 uses Anthropic Messages.
+Set its base URL in the **DeepSeek API** provider or the `llm-deepseek`
+configuration. It adds `/v1` when needed and appends `/messages`. Changing
+only the URL cannot select a different protocol.
 
-```text
-API key:  <the Router-Maestro server API key, not the DeepSeek key>
-Base URL: https://<router-maestro-host>/api/openai/v1
-Models:   deepseek-flash
-          deepseek-v4-pro
+Use the Router-Maestro server key for both the model and the search plugin.
+For example, merge these fields into the existing profile patch, retaining
+any configured models. The shipped Headless profile reads the key from its
+environment and ignores credentials saved in the desktop app.
+
+```yaml
+- id: llm-deepseek
+  config:
+    baseURL: https://ai.example.com/api/anthropic
+    apiKeyEnv: ROUTER_MAESTRO_API_KEY
 ```
 
 `deepseek-flash` is the canonical API ID for multimodal DeepSeek-V4.1-Flash.
 The retired `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` IDs remain
 accepted as compatibility aliases and route to `deepseek-flash`, but are not
-listed as current models. DSH appends `/chat/completions` to the Base URL.
+listed as current models.
 The [default mappings](#model-aliases) pin the two official bare IDs to
-the `deepseek` provider. Router-Maestro
-replaces the downstream authorization header with the server-side DeepSeek
-credential, and preserves DeepSeek-specific Chat fields such as
-`reasoning_content`, `thinking`, and future extension fields. The provider
-catalog also exposes the unambiguous `deepseek/<model>` form to other clients.
-The Anthropic-compatible
-`/messages/count_tokens` route also calls DeepSeek's native exact-count endpoint
+the `deepseek` provider. Router-Maestro uses its stored DeepSeek credential
+and preserves native Messages fields. The provider catalog also exposes the
+unambiguous `deepseek/<model>` form to other clients. The Anthropic-compatible
+`/api/anthropic/v1/messages/count_tokens` route calls DeepSeek's exact-count endpoint
 and falls back to local estimation only if that upstream helper is unavailable.
 
 When DeepSeek rejects a request for exceeding the model context window,
@@ -410,14 +555,12 @@ request-specific token counts are not copied downstream. DSH uses the
 structured classification to run its context-overflow compaction and retry
 flow.
 
-The same Base URL exposes DeepSeek's OpenAI-compatible Files API at
-`/api/openai/v1/files`. DSH can upload a vision image, reuse its `file-api-*`
-ID, list or inspect stored files, and delete files without falling back to
-inline base64. These operations always target the built-in DeepSeek provider
-and its server-side credential; they do not participate in model routing or
-provider fallback. DeepSeek currently accepts JPEG, PNG, GIF, and WebP uploads
-up to 64 MiB, with either permanent storage or an optional lifetime from one
-hour to 30 days.
+Clients using the OpenAI-compatible Files API can upload vision images at
+`/api/openai/v1/files`, reuse their `file-api-*` IDs, list or inspect stored
+files, and delete them. These operations target the built-in DeepSeek provider
+and its server-side credential. DeepSeek currently accepts JPEG, PNG, GIF,
+and WebP uploads up to 64 MiB, with either permanent storage or an optional
+lifetime from one hour to 30 days.
 
 ## Configure with the Local Web Portal
 
@@ -631,7 +774,7 @@ Router-Maestro follows XDG paths on Unix-like systems:
 | --- | --- | --- |
 | `~/.config/router-maestro/contexts.json` | Deployment endpoints, server keys and model aliases | Yes |
 | `~/.config/router-maestro/providers.json` | Custom provider definitions | Usually no |
-| `~/.config/router-maestro/priorities.json` | Auto, fallback, guards, audit policy | No prompts, but operationally sensitive |
+| `~/.config/router-maestro/priorities.json` | Auto, fallback, web search, guards, audit policy | No prompts, but operationally sensitive |
 | `~/.config/router-maestro/projects.json` | Projects explicitly added to the portal | No |
 | `~/.local/share/router-maestro/auth.json` | Provider OAuth/API credentials | Yes |
 | `~/.local/share/router-maestro/reasoning-capsule-keys.json` | Single-instance reasoning capsule keys | Yes |

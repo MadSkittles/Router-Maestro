@@ -22,6 +22,7 @@ from router_maestro.auth.github_oauth import (
 )
 from router_maestro.auth.storage import OAuthCredential
 from router_maestro.config.contexts import ModelAliases
+from router_maestro.config.priorities import WEB_SEARCH_DISABLED, SearchProviders
 from router_maestro.config.repository import (
     RuntimeConfigConflictError,
     RuntimeConfigRepository,
@@ -502,6 +503,14 @@ async def update_model_aliases(
 # ============================================================================
 
 
+@router.get("/web-search/providers")
+async def list_search_providers(model_router: Router = Depends(get_app_router)) -> SearchProviders:
+    """Discover connected search providers without issuing a model or search request."""
+    return SearchProviders(
+        providers=model_router.provider_registry.search_providers(model_router.providers)
+    )
+
+
 @router.get("/priorities", response_model=PrioritiesResponse)
 async def get_priorities(
     response: Response,
@@ -533,6 +542,15 @@ async def update_priorities(
                 current_revision=current.revision,
             )
         replacement_config = current.config.model_validate(replacement)
+        selected = replacement_config.web_search
+        if selected != WEB_SEARCH_DISABLED and selected != current.config.web_search:
+            # An existing offline selection must not block unrelated runtime edits.
+            async with await router_owner.acquire() as lease:
+                registry = lease.router.provider_registry
+                if registry.search_provider(lease.router.providers, selected) is None:
+                    raise HTTPException(
+                        422, "Select a connected provider that supports web search."
+                    )
         candidate = repository.prepare(replacement_config)
         if candidate.revision == current.revision:
             _set_revision_etag(response, current.revision)

@@ -10,6 +10,7 @@ from rich.console import Console
 
 from router_maestro.cli import model as model_cli
 from router_maestro.cli.client import AdminConfigConflictError
+from router_maestro.config.priorities import SearchProviderInfo
 
 
 def _runtime_config() -> dict:
@@ -60,6 +61,12 @@ class _RuntimeConfigClient:
     async def get_runtime_config(self) -> dict:
         self.get_calls += 1
         return deepcopy(self.source)
+
+    async def list_search_providers(self):
+        return [
+            SearchProviderInfo(id="deepseek", display_name="DeepSeek", supports_fetch=True),
+            SearchProviderInfo(id="demo", display_name="Demo", supports_fetch=False),
+        ]
 
     async def get_priorities(self) -> dict:
         raise AssertionError("mutations must read the complete versioned runtime config")
@@ -212,3 +219,43 @@ def test_auto_configure_priority_chain_uses_ordered_dropdowns(monkeypatch) -> No
     assert patched["auto"]["priority_chain"] == ["second/model", "first/model"]
     for field in ("model_overrides", "thinking", "guards", "beta_strip", "audit"):
         assert patched[field] == client.source[field]
+
+
+def test_context_search_backend_uses_one_revision_and_preserves_auto(monkeypatch):
+    client = _RuntimeConfigClient()
+    client.source["web_search"] = "disabled"
+    monkeypatch.setattr(model_cli, "get_admin_client", lambda: client)
+    model_cli.web_search("deepseek")
+    patched = _assert_single_snapshot_patch(client)
+    assert patched["web_search"] == "deepseek"
+    assert patched["priorities"] == client.source["priorities"]
+
+
+def test_context_search_refuses_unsupported_server_or_stale_revision(monkeypatch):
+    client = _RuntimeConfigClient(conflict=True)
+    monkeypatch.setattr(model_cli, "get_admin_client", lambda: client)
+    with pytest.raises(typer.Exit):
+        model_cli.web_search("deepseek")
+    assert not client.patch_calls
+    client.source["web_search"] = "deepseek"
+    model_cli.web_search()
+    assert not client.patch_calls
+    with pytest.raises(typer.Exit):
+        model_cli.web_search("disabled")
+    assert len(client.patch_calls) == 1
+
+
+def test_search_cli_lists_remote_choices_and_validates_selection(monkeypatch, capsys):
+    client = _RuntimeConfigClient()
+    client.source["web_search"] = "offline"
+    monkeypatch.setattr(model_cli, "get_admin_client", lambda: client)
+    model_cli.web_search()
+    output = capsys.readouterr().out
+    assert "unavailable" in output and "Demo (demo)" in output
+    with pytest.raises(typer.BadParameter):
+        model_cli.web_search("unknown")
+    assert not client.patch_calls
+    monkeypatch.setattr(model_cli, "supports_dropdowns", lambda: True)
+    monkeypatch.setattr(model_cli, "select_dropdown", lambda _, choices, default: choices[-1][1])
+    model_cli.web_search(select=True)
+    assert client.patch_calls[0][0]["web_search"] == "demo"

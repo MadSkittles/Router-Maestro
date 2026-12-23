@@ -120,6 +120,85 @@ Provider/model selection remains independent of plugin registration and protocol
 translation. See [Provider Plugins](provider-plugins.md) for the registration,
 request-hook, codec-option, endpoint, and lifecycle contracts.
 
+### Native web search
+
+The [server search setting](configuration.md#native-web-search) selects a
+[connected retrieval provider](provider-plugins.md#standalone-search-and-page-retrieval)
+separately from model routing. It receives structured queries with domain and
+recency filters. The DeepSeek adapter converts those filters into its own
+search operators and sends
+`POST /v1/tools/search` with `query`, `count` and `need_content: false`, or
+`POST /v1/tools/fetch` with `url`. Only the provider's credentials travel
+upstream. The retrieval step makes no model call and does not retry against
+a different provider. HTTP 503 indicates that retrieval is disabled or the
+selected provider is unavailable, unauthenticated or lacks a required capability.
+
+#### DeepSeek Harness
+
+DSH 0.3.0-rc.1 has two search modes. [Configure the search provider](configuration.md#dsh-search)
+independently of the conversation model.
+
+| DSH operation | Request to Router-Maestro | Result |
+| --- | --- | --- |
+| DeepSeek server-side search | `POST /api/anthropic/v1/messages` with `web_search_20250305` | Native Messages blocks and citations |
+| DeepSeek Search API | `POST /api/anthropic/v1/tools/search` or `POST /v1/tools/search` | `results` with URL, title, snippet, summary and nullable date |
+| DeepSeek Fetch API | `POST /api/anthropic/v1/tools/fetch` or `POST /v1/tools/fetch` | Page `title` and Markdown `content` |
+
+For server-side search, DSH creates a separate Messages request. With a
+DeepSeek model, the native binding forwards the tool declaration and preserves
+`server_tool_use`, `web_search_tool_result`, text citations and usage. The
+standalone setting has no effect on this model call. Router-Maestro does not
+interpret client functions named `web_search` as requests to search.
+
+The two standalone operations accept the JSON bodies sent by DSH. Search
+requires a nonblank `query` of at most 10,000 characters. `count` defaults to
+10 and must be between 1 and 50. Omit `need_content` or set it to `false`.
+Router-Maestro discards `ori_question`, duplicate URLs and unsafe result
+links. Fetch accepts a single public HTTP(S) `url` up to 8,192 characters.
+All paths require the Router-Maestro key. Errors under `/api/anthropic`
+use Anthropic error envelopes. The root tool paths use OpenAI-compatible errors.
+
+#### Codex and Antigravity
+
+**Codex.** The authenticated endpoint `POST /api/openai/v1/alpha/search`
+implements the standalone [Codex request and response types](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/codex-api/src/search.rs).
+The following example uses one of the eight operations permitted across
+`commands.search_query`, `commands.open` and `commands.find` in a request.
+
+```json
+{
+  "id": "example-session",
+  "model": "github-copilot/gpt-6-luna",
+  "commands": {"search_query": [{"q": "Python releases", "domains": ["python.org"]}]},
+  "settings": {"external_web_access": true}
+}
+```
+
+The result contains model-readable `output` and structured `results` with
+`ref_id`, URL, title and snippet. Pass the same session `id` and the returned
+`ref_id` to `open` or `find`. Both also accept an HTTP(S) URL. A reference
+from one provider cannot be opened through a different provider. References
+expire after 30 minutes, with a maximum of 4,096 per process. Use sticky routing
+across replicas or use URLs directly. A restart invalidates existing references.
+A page read returns numbered Markdown lines. Find operates on the full page
+before clipping the matching excerpts. Output size follows approximate character
+budgets for the requested length and token allowance.
+
+Only explicit live access (`true` or `"live"`) is supported. Domain lists
+intersect with allowed domains, and blocked domains take priority. The adapter
+applies these filters to search results and requested page URLs. Fetch runs
+through the selected provider and follows its access policies. Unsupported commands fail before
+retrieval. A successful empty search returns an empty list.
+
+**Antigravity.** A standalone Gemini `googleSearch` with one user text part
+returns up to five source summaries, falling back to snippets or titles.
+`groundingMetadata` on the candidate carries `webSearchQueries`,
+`groundingChunks` and `groundingSupports` with UTF-8 byte offsets.
+The streaming method returns one SSE event after retrieval. This is an
+excerpt response for the client's search tool. Mixed tools, multi-turn
+history and generation options on that request are rejected. Ordinary
+Gemini generation and Responses tool handling keep their existing paths.
+
 ### Reasoning continuation capsules
 
 Responses reasoning state that must cross an Anthropic or Gemini boundary is

@@ -1,17 +1,22 @@
-"""DeepSeek Harness (`~/.dsh/settings.yaml`) config generation."""
+"""DeepSeek Harness search and legacy model configuration."""
 
 from __future__ import annotations
 
+import asyncio
+import os
 import re
 from collections.abc import MutableMapping
 from io import StringIO
 from pathlib import Path
 from typing import Any
 
+import typer
 from rich.panel import Panel
+from rich.text import Text
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
+from router_maestro.cli.client import AdminClientError, get_admin_client
 from router_maestro.cli.client_configs.base import (
     ClientConfig,
     GenerateContext,
@@ -22,6 +27,15 @@ from router_maestro.cli.client_configs.base import (
     _select_model_dict,
     console,
 )
+from router_maestro.cli.client_configs.dsh_search import (
+    DshFetchMode,
+    DshSearchMode,
+    check_search_backend,
+    configure_dsh_search,
+    dsh_search_path,
+    messages_search_models,
+)
+from router_maestro.cli.client_configs.prompts import select_dropdown, supports_dropdowns
 
 _DSH_PROVIDER_ID = "router-maestro"
 _DSH_DEFAULT_CONTEXT_WINDOW = 262_144
@@ -208,7 +222,71 @@ class DshConfig(ClientConfig):
 
     key = "dsh"
     display_name = "DeepSeek Harness"
-    description = "Generate settings.yaml for DSH"
+    description = "Configure DSH web search or the legacy model catalog"
+
+    def generate(
+        self, *, id_style: IdStyle | None = None, user_options: dict | None = None
+    ) -> None:
+        if user_options is None and id_style is None and supports_dropdowns():
+            mode = select_dropdown(
+                "DSH settings to update",
+                [
+                    ("Search via the server provider", DshSearchMode.STANDALONE),
+                    ("Search via Anthropic Messages", DshSearchMode.MESSAGES),
+                    ("Model catalog (legacy settings.yaml)", None),
+                ],
+            )
+            if mode is not None:
+                fetch = select_dropdown(
+                    "Page retrieval",
+                    [
+                        ("Keep current fetcher", DshFetchMode.KEEP),
+                        ("Local HTTP", DshFetchMode.HTTP),
+                        ("Server provider", DshFetchMode.PROVIDER),
+                    ],
+                )
+                user_options = {"mode": mode, "fetch": fetch, "model": None, "preview": False}
+        if user_options is None:
+            super().generate(id_style=id_style)
+            return
+        try:
+            self._generate_search(**user_options)
+        except (AdminClientError, OSError, ValueError) as error:
+            console.print(Text(str(error), style="red"))
+            raise typer.Exit(1) from error
+
+    @staticmethod
+    def _generate_search(
+        *, mode: DshSearchMode, model: str | None, fetch: DshFetchMode, preview: bool
+    ) -> None:
+        client = get_admin_client()
+        if mode == DshSearchMode.STANDALONE or fetch == DshFetchMode.PROVIDER:
+            config = asyncio.run(client.get_runtime_config())
+            providers = asyncio.run(client.list_search_providers())
+            selected = check_search_backend(config.get("web_search", ""), providers, fetch)
+            console.print(Text(f"Server search provider: {selected.display_name} ({selected.id})"))
+        if mode == DshSearchMode.MESSAGES:
+            models = messages_search_models(asyncio.run(client.list_models()))
+            if not models:
+                raise ValueError("No Messages search model is available on this server.")
+            if model is None:
+                model = (
+                    select_dropdown("Search model", [(item, item) for item in models])
+                    if supports_dropdowns()
+                    else models[0]
+                )
+            if model not in models:
+                raise ValueError("Select a Messages search model from this context's catalog.")
+        path = dsh_search_path(Path.home(), os.environ)
+        result = configure_dsh_search(
+            path, endpoint=client.endpoint, mode=mode, model=model, fetch=fetch, apply=not preview
+        )
+        console.print(
+            Text(f"{'Preview' if preview else 'Configured'} DSH search for all profiles in {path}")
+        )
+        console.print(Text(result.preview))
+        if result.backup:
+            console.print(Text(f"Backup: {result.backup}"))
 
     def paths(self) -> dict[str, Path]:
         return get_dsh_paths()

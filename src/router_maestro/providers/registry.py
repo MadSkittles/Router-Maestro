@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 
+from router_maestro.config.priorities import WEB_SEARCH_DISABLED, SearchProviderInfo
 from router_maestro.providers.endpoints import ProviderEndpoint
+from router_maestro.providers.web_search import WebFetchProvider, WebSearchProvider
 from router_maestro.routing.model_ref import validate_provider_id
 
 if TYPE_CHECKING:
@@ -83,6 +85,30 @@ class ProviderRegistry:
     @property
     def auth_definitions(self) -> tuple[ProviderAuthDefinition, ...]:
         return tuple(plugin.auth for plugin in self.plugins)
+
+    @staticmethod
+    def search_provider(
+        providers: Mapping[str, BaseProvider], provider_id: str
+    ) -> WebSearchProvider | None:
+        """Resolve a standalone tool against the current generation, including configured types."""
+        if provider_id == WEB_SEARCH_DISABLED:
+            return None
+        provider = providers.get(provider_id)
+        if isinstance(provider, WebSearchProvider) and provider.is_authenticated():
+            return provider
+        return None
+
+    def search_providers(self, providers: Mapping[str, BaseProvider]) -> list[SearchProviderInfo]:
+        names = {item.provider: item.display_name for item in self.auth_definitions}
+        return [
+            SearchProviderInfo(
+                id=key,
+                display_name=names.get(key, key),
+                supports_fetch=isinstance(provider, WebFetchProvider),
+            )
+            for key in providers
+            if (provider := self.search_provider(providers, key)) is not None
+        ]
 
     def with_plugins(self, *plugins: ProviderPlugin) -> ProviderRegistry:
         return ProviderRegistry(
