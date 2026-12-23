@@ -937,6 +937,10 @@ def test_web_search_editor_targets_selected_context_and_preserves_config(tmp_pat
         assert writes == [expected]
         page = client.get("/").text
         assert 'id="rm-search-provider"' in page and 'id="rm-codex-search-mode"' in page
+        assert (
+            '<span class="rm-choice-meta">Live search requires a provider in Web Search.</span>'
+            in page
+        )
         assert "searchSave.disabled = !canSaveSearch();" in page
         assert '<option value="deepseek">' not in page
 
