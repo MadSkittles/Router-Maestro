@@ -1,6 +1,6 @@
 """Shared foundation for per-client config generation.
 
-Each external client (Claude Code, Codex, Gemini CLI, DSH) subclasses
+Each external client (Claude Code, Codex, Antigravity CLI, DSH) subclasses
 :class:`ClientConfig` and owns its *entire* generation flow via the template
 method :meth:`ClientConfig.generate`. This module holds the pieces every client
 shares: model fetch/display/selection, the backup prompt, the level picker, the
@@ -347,7 +347,7 @@ class ClientConfig(ABC):
         """Whether ``bare_id`` belongs to this client's native vendor.
 
         The official-id option is only offered for native models (Codex↔OpenAI,
-        Claude Code↔Anthropic, Gemini CLI↔Google).
+        Claude Code↔Anthropic, Antigravity CLI↔Google).
         """
 
     @abstractmethod

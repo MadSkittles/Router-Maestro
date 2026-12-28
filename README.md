@@ -5,13 +5,13 @@
 [![PyPI](https://img.shields.io/pypi/v/router-maestro)](https://pypi.org/project/router-maestro/)
 
 **Use the full GitHub Copilot model catalog from Claude Code, OpenAI Codex,
-Gemini CLI, and any OpenAI-, Anthropic-, or Gemini-compatible client.**
+Antigravity CLI, and any OpenAI-, Anthropic-, or Gemini-compatible client.**
 
 Router-Maestro is a local or self-hosted model gateway. It separates the client
 protocol from the upstream model transport, so a client is no longer limited to
 models that natively speak its API. Claude Code can use Responses-only GPT
-models; Codex can use Claude, Gemini, Grok, and MAI models; Gemini CLI can use
-the same catalog through its native API surface.
+models; Codex can use Claude, Gemini, Grok, and MAI models; Antigravity CLI can
+use the same catalog through its native Gemini API surface.
 
 <https://github.com/user-attachments/assets/35f7c0f5-967a-4f93-aec8-c34b460a0032>
 
@@ -19,7 +19,7 @@ the same catalog through its native API surface.
 
 - **One Copilot subscription, every compatible client.** Authenticate once with
   GitHub Copilot and expose its live catalog—including GPT, Claude, Gemini,
-  Grok, and MAI—to Claude Code, Codex, Gemini CLI, DeepSeek Harness, and API clients.
+  Grok, and MAI—to Claude Code, Codex, Antigravity CLI, DeepSeek Harness, and API clients.
 - **Protocol-independent routing.** Anthropic Messages, OpenAI Chat
   Completions, OpenAI Responses, and Gemini generation enter one dispatcher;
   providers choose the best Messages, Chat, or Responses upstream transport.
@@ -55,7 +55,7 @@ the same catalog through its native API surface.
 | OpenAI Codex / OpenAI SDK | OpenAI Responses | Yes, including Claude, Gemini, Grok, and MAI |
 | DeepSeek Harness (DSH) | OpenAI Responses or native DeepSeek Messages | Yes, via the [Router-Maestro Responses provider](docs/configuration.md#deepseek-harness-dsh) |
 | OpenAI-compatible clients | Chat Completions | Yes, subject to feature representability |
-| Gemini CLI / Gemini SDK | Gemini `generateContent` | Yes, across available upstream transports |
+| Antigravity CLI / Gemini SDK | Gemini `generateContent` | Yes, across available upstream transports |
 
 ### Providers
 
@@ -124,7 +124,7 @@ Or configure a client from the terminal:
 ```bash
 router-maestro config claude-code
 router-maestro config codex
-router-maestro config gemini
+router-maestro config antigravity
 router-maestro config dsh
 ```
 
@@ -292,7 +292,7 @@ authority.
 ### Use and operations
 
 - [Configuration Guide](docs/configuration.md) — contexts, providers, CLI and
-  Web configuration, Claude Code, Codex, Gemini CLI, Auto, and AI-agent prompts
+  Web configuration, Claude Code, Codex, Antigravity CLI, Auto, and AI-agent prompts
 - [Deployment Guide](docs/deployment.md) — native, Docker, VPS, Traefik/HTTPS,
   upgrades, rollback, multi-instance keys, and AI-agent prompts
 - [Metrics and Observability](docs/observability.md) — Prometheus metrics,

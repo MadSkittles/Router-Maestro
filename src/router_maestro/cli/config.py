@@ -12,6 +12,7 @@ import typer
 from rich.prompt import Confirm, Prompt
 
 from router_maestro.cli.client_configs import IdStyle, get_client, list_clients
+from router_maestro.cli.client_configs.antigravity import ShellKind
 from router_maestro.cli.client_configs.base import console
 from router_maestro.cli.client_configs.dsh_search import DshFetchMode, DshSearchMode
 
@@ -73,10 +74,25 @@ def codex_config(
     get_client("codex")().generate(id_style=id_style, user_options=options)
 
 
-@app.command(name="gemini")
-def gemini_cli_config(id_style: Annotated[IdStyle | None, _ID_STYLE_OPT] = None) -> None:
-    """Generate Gemini CLI .env for router-maestro."""
-    get_client("gemini")().generate(id_style=id_style)
+@app.command(name="antigravity")
+def antigravity_config(
+    shell: Annotated[
+        ShellKind | None,
+        typer.Option(
+            "--shell",
+            help="Target shell format (auto-detected from SHELL when omitted).",
+        ),
+    ] = None,
+    apply: Annotated[
+        bool | None,
+        typer.Option(
+            "--apply/--no-apply",
+            help="Insert into the detected shell profile without prompting, or display only.",
+        ),
+    ] = None,
+) -> None:
+    """Show or install environment variables for Antigravity CLI (agy)."""
+    get_client("antigravity")().generate(user_options={"shell": shell, "apply": apply})
 
 
 @app.command(name="dsh")
@@ -137,7 +153,6 @@ from router_maestro.cli.client_configs.claude_code import (  # noqa: E402
     _prompt_endpoint_mode,
     _with_context_suffix,
 )
-from router_maestro.cli.client_configs.gemini import _parse_env_file  # noqa: E402
 
 __all__ = [
     "Confirm",
@@ -150,16 +165,15 @@ __all__ = [
     "_catalog_has_claude_model",
     "_context_from_existing_value",
     "_model_key",
-    "_parse_env_file",
     "_prompt_endpoint_mode",
     "_select_model",
     "_select_model_dict",
     "_with_context_suffix",
+    "antigravity_config",
     "app",
     "claude_code_config",
     "codex_config",
     "config_callback",
     "console",
     "dsh_config",
-    "gemini_cli_config",
 ]

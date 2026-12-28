@@ -110,7 +110,7 @@ def test_dsh_client_is_registered() -> None:
     assert [client.key for client in list_clients()] == [
         "claude-code",
         "codex",
-        "gemini",
+        "antigravity",
         "dsh",
     ]
 

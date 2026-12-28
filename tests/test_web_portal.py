@@ -11,6 +11,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from router_maestro.cli.client_configs.antigravity import ShellKind
 from router_maestro.cli.client_configs.base import ContextWindowChoice
 from router_maestro.config.contexts import ContextConfig, ContextsConfig
 from router_maestro.web.app import create_portal_app
@@ -301,10 +302,11 @@ def test_project_registry_merges_client_trust_and_explicit_paths(tmp_path: Path)
     home = tmp_path / "home"
     shared = tmp_path / "shared"
     codex_only = tmp_path / "codex-only"
+    antigravity_project = tmp_path / "antigravity-project"
     gemini_parent = tmp_path / "gemini-workspaces"
     gemini_project = gemini_parent / "gemini-project"
     added = tmp_path / "added"
-    for path in (shared, codex_only, gemini_project, added):
+    for path in (shared, codex_only, antigravity_project, gemini_project, added):
         path.mkdir(parents=True)
         (path / ".git").mkdir()
 
@@ -328,7 +330,11 @@ def test_project_registry_merges_client_trust_and_explicit_paths(tmp_path: Path)
         ),
         encoding="utf-8",
     )
-    (home / ".gemini").mkdir()
+    (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+        json.dumps({"trustedWorkspaces": [str(antigravity_project)]}),
+        encoding="utf-8",
+    )
     (home / ".gemini" / "trustedFolders.json").write_text(
         f'{{\n  // Gemini CLI accepts JSONC comments\n  "{gemini_project}": "TRUST_PARENT"\n}}\n',
         encoding="utf-8",
@@ -347,6 +353,7 @@ def test_project_registry_merges_client_trust_and_explicit_paths(tmp_path: Path)
 
     assert projects[str(shared.resolve())] == ["Claude", "Codex"]
     assert projects[str(codex_only.resolve())] == ["Codex"]
+    assert projects[str(antigravity_project.resolve())] == ["Antigravity"]
     assert projects[str(gemini_project.resolve())] == ["Gemini"]
     assert projects[str(added.resolve())] == ["Added"]
 
@@ -650,6 +657,86 @@ async def test_codex_project_mismatch_explains_model_override_boundary(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_antigravity_portal_displays_env_vars_only_without_modifying_files(
+    tmp_path: Path,
+) -> None:
+    calls: list[str] = []
+
+    def fail_on_catalog(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(500)
+
+    service = _service(
+        tmp_path,
+        environment={"SHELL": "/bin/zsh"},
+        transport=httpx.MockTransport(fail_on_catalog),
+    )
+
+    preview = await service.preview_config(PortalConfigRequest(context="hk", client="antigravity"))
+    assert calls == []
+    assert preview.shell == "zsh"
+    assert preview.target_path == "~/.zshrc"
+    assert 'export GOOGLE_GEMINI_BASE_URL="https://router.example/api/gemini"' in preview.content
+    assert 'export GEMINI_API_KEY="********"' in preview.content
+    assert "sk-rm-secret" not in preview.content
+    assert not (service.home / ".zshrc").exists()
+    assert not (service.home / ".gemini").exists()
+
+    fish = await service.preview_config(
+        PortalConfigRequest(context="hk", client="antigravity", shell=ShellKind.FISH)
+    )
+    assert fish.shell == "fish"
+    assert 'set -gx GOOGLE_GEMINI_BASE_URL "https://router.example/api/gemini"' in fish.content
+    assert 'set -gx GEMINI_API_KEY "********"' in fish.content
+
+    powershell = await service.preview_config(
+        PortalConfigRequest(context="hk", client="antigravity", shell=ShellKind.POWERSHELL)
+    )
+    assert powershell.shell == "powershell"
+    assert "$env:GOOGLE_GEMINI_BASE_URL = 'https://router.example/api/gemini'" in powershell.content
+    assert "$env:GEMINI_API_KEY = '********'" in powershell.content
+
+    with pytest.raises(PortalServiceError, match="display-only") as apply_err:
+        await service.apply_config(PortalConfigRequest(context="hk", client="antigravity"))
+    assert apply_err.value.status_code == 400
+    assert not (service.home / ".zshrc").exists()
+    assert not (service.home / ".gemini").exists()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_project_scope_and_removed_gemini_client_are_rejected(
+    tmp_path: Path,
+) -> None:
+    service = _service(tmp_path, environment={"SHELL": "/bin/zsh"})
+    project = tmp_path / "project"
+    project.mkdir()
+    service.add_project(str(project))
+    project_request = PortalConfigRequest(
+        context="hk",
+        client="antigravity",
+        level="project",
+        project_path=str(project),
+    )
+    with pytest.raises(PortalServiceError, match="user-level"):
+        await service.preview_config(project_request)
+
+    with TestClient(create_portal_app(service)) as client:
+        removed = client.post(
+            "/api/config/preview",
+            json={"context": "hk", "client": "gemini", "main_model": "github-copilot/gpt-5.6-sol"},
+        )
+        assert removed.status_code == 422
+        ok = client.post("/api/config/preview", json={"context": "hk", "client": "antigravity"})
+        assert ok.status_code == 200
+        assert ok.json()["shell"] == "zsh"
+        assert "sk-rm-secret" not in ok.text
+        apply_resp = client.post(
+            "/api/config/apply", json={"context": "hk", "client": "antigravity"}
+        )
+        assert apply_resp.status_code == 400
+
+
+@pytest.mark.asyncio
 async def test_dsh_preview_preserves_existing_settings_and_uses_total_context(
     tmp_path: Path,
 ) -> None:
@@ -759,6 +846,12 @@ def test_portal_app_serves_ui_and_sensitive_key_only_on_explicit_route(tmp_path:
     assert page.status_code == 200
     assert "ROUTER-MAESTRO" in page.text
     assert "Codex Catalog" in page.text
+    assert '<option value="antigravity">Antigravity CLI</option>' in page.text
+    assert '<option value="gemini">' not in page.text
+    assert 'antigravity: "Shell environment (display only)"' in page.text
+    assert 'id="rm-antigravity-shell"' in page.text
+    assert 'id="rm-antigravity-help"' in page.text
+    assert "COPY ENV" in page.text
     assert '<option value="dsh">DeepSeek Harness</option>' in page.text
     assert 'dsh: "~/.dsh/settings.yaml"' in page.text
     assert "SAVE AUTO PROFILE" in page.text
