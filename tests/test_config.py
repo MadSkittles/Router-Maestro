@@ -1393,28 +1393,6 @@ def test_claude_config_adds_1m_suffix_to_any_selected_model(tmp_path, monkeypatc
     assert data["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "1000000"
 
 
-def test_gemini_config_qualified_model_preserves_public_id(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setattr(cli_config.Path, "home", classmethod(lambda cls: home))
-    monkeypatch.setattr(cli_config.Path, "cwd", classmethod(lambda cls: tmp_path))
-    monkeypatch.setattr(
-        cc_base,
-        "_fetch_and_display_models",
-        lambda: [_qualified_server_models()[2]],
-    )
-    monkeypatch.setattr(cc_base, "get_admin_client", lambda: _StubAdminClient())
-    monkeypatch.setattr(cc_base, "get_current_context_api_key", lambda: "test-key")
-    answers = iter(["1", "1"])
-    monkeypatch.setattr(cli_config.Prompt, "ask", lambda *a, **kw: next(answers))
-    monkeypatch.setattr(cli_config.Confirm, "ask", lambda *a, **kw: False)
-
-    cli_config.gemini_cli_config(id_style=IdStyle.QUALIFIED)
-
-    env = cli_config._parse_env_file(home / ".gemini" / ".env")
-    assert env["GEMINI_MODEL"] == "github-copilot/gemini-2.5-pro"
-
-
 class TestOfficialIdStyleEndToEnd:
     """End-to-end ``--id-style official`` behavior through the command functions.
 
@@ -1443,28 +1421,6 @@ class TestOfficialIdStyleEndToEnd:
             data = tomllib.load(f)
         # Claude is not OpenAI-native → must NOT be converted; provider prefix kept.
         assert data["model"] == "github-copilot/claude-opus-4.6"
-
-    def test_gemini_official_writes_unprefixed_gemini(self, tmp_path, monkeypatch):
-        home = tmp_path / "home"
-        home.mkdir()
-        monkeypatch.setattr(cli_config.Path, "home", classmethod(lambda cls: home))
-        monkeypatch.setattr(cli_config.Path, "cwd", classmethod(lambda cls: tmp_path))
-        monkeypatch.setattr(
-            cc_base,
-            "_fetch_and_display_models",
-            lambda: [_qualified_server_models()[2]],
-        )
-        monkeypatch.setattr(cc_base, "get_admin_client", lambda: _StubAdminClient())
-        monkeypatch.setattr(cc_base, "get_current_context_api_key", lambda: "test-key")
-        answers = iter(["1", "1"])
-        monkeypatch.setattr(cli_config.Prompt, "ask", lambda *a, **kw: next(answers))
-        monkeypatch.setattr(cli_config.Confirm, "ask", lambda *a, **kw: False)
-
-        cli_config.gemini_cli_config(id_style=IdStyle.OFFICIAL)
-
-        env = cli_config._parse_env_file(home / ".gemini" / ".env")
-        # gemini-2.5-pro is Google-native → official id drops prefix, keeps dots.
-        assert env["GEMINI_MODEL"] == "gemini-2.5-pro"
 
     def test_claude_official_converts_dots_to_dashes(self, tmp_path, monkeypatch):
         home = tmp_path / "home"

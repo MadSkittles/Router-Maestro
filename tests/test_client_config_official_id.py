@@ -10,10 +10,10 @@ native-family conversion semantics.
 from rich.console import Console
 
 from router_maestro.cli.client_configs import base as cc_base
+from router_maestro.cli.client_configs.antigravity import AntigravityConfig
 from router_maestro.cli.client_configs.base import IdStyle, ModelSelection
 from router_maestro.cli.client_configs.claude_code import ClaudeCodeConfig
 from router_maestro.cli.client_configs.codex import CodexConfig
-from router_maestro.cli.client_configs.gemini import GeminiConfig
 
 _GPT = {"provider": "github-copilot", "id": "gpt-5.5", "name": "GPT-5.5"}
 _CLAUDE = {"provider": "github-copilot", "id": "claude-opus-4.6", "name": "Claude Opus 4.6"}
@@ -52,7 +52,9 @@ class TestResolveModelString:
         )
 
     def test_official_native_gemini_keeps_dots(self):
-        assert GeminiConfig().resolve_model_string(_GEMINI, IdStyle.OFFICIAL) == "gemini-2.5-pro"
+        assert AntigravityConfig().resolve_model_string(_GEMINI, IdStyle.OFFICIAL) == (
+            "gemini-2.5-pro"
+        )
 
     def test_bare_non_native_drops_only_provider_prefix(self):
         assert CodexConfig().resolve_model_string(_CLAUDE, IdStyle.BARE) == "claude-opus-4.6"

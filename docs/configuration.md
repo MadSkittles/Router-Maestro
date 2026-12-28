@@ -339,13 +339,14 @@ Run one of the interactive wizards:
 ```bash
 router-maestro config claude-code
 router-maestro config codex
-router-maestro config gemini
+router-maestro config antigravity
 router-maestro config dsh
 ```
 
 Or run `router-maestro config` to choose the client interactively. Each wizard:
 
-- chooses a supported scope (DSH is user-only; the other clients support user or project);
+- chooses a supported scope (Antigravity CLI and DSH are user-only; Claude Code
+  and Codex support user or project);
 - offers to back up an existing target file;
 - fetches the active server's current model catalog;
 - selects a model and relevant context window;
@@ -441,31 +442,40 @@ inherits the user-level provider. Therefore:
 2. configure the project model second; and
 3. keep the project context consistent with the inherited user provider.
 
-### Gemini CLI
+### Antigravity CLI
 
-Targets:
+Antigravity CLI (`agy`) reads `GOOGLE_GEMINI_BASE_URL` and `GEMINI_API_KEY` from
+your shell environment (it does not load `.env` files). Router-Maestro does not
+create or modify `~/.gemini/antigravity-cli/settings.json`.
 
-| Scope | File |
-| --- | --- |
-| User | `~/.gemini/.env` |
-| Project | `./.gemini/.env` |
+Run `router-maestro config antigravity` to display the required environment
+variables for the active context:
 
-The generator sets the stable Router-Maestro Gemini base, server key, selected
-model, and disables Gemini telemetry in the generated file:
-
-```text
-GOOGLE_GEMINI_BASE_URL=<context endpoint>/api/gemini
-GEMINI_MODEL=<selected model>
+```bash
+export GOOGLE_GEMINI_BASE_URL="<context endpoint>/api/gemini"
+export GEMINI_API_KEY="<context Router-Maestro API key>"
 ```
 
-The API path still contains `v1beta` when Gemini CLI calls generation methods;
+The CLI detects your shell (`zsh`, `bash`, `fish`, `powershell`, or POSIX `sh`)
+and asks whether to insert or update a managed block in the matching shell
+profile (for example `~/.zshrc`, `~/.bashrc`, `~/.config/fish/config.fish`, or
+PowerShell `$PROFILE`), backing up the existing file first. Use `--shell` to
+override the detected shell and `--apply` / `--no-apply` for non-interactive
+runs. In `router-maestro web`, selecting **Antigravity CLI** displays the
+environment variables for the chosen context and shell format with a **Copy
+Env** action without modifying any files.
+
+Make sure `"modelProvider": "gemini"` is set in
+`~/.gemini/antigravity-cli/settings.json`, then reload your shell (for example
+`source ~/.zshrc`) before launching `agy`.
+
+The API path still contains `v1beta` when Antigravity calls generation methods;
 that is the Gemini protocol version, not a Router-Maestro beta endpoint.
 
-Antigravity uses the same Gemini endpoint. It can request
-`gemini-3.1-flash-lite-preview` for tool safety ratings and
-`gemini-3.1-flash-lite` for conversation titles. The default preview
-[mapping](#model-aliases) handles both spellings. Add the stable ID
-separately to choose a different target for titles.
+Antigravity can request `gemini-3.1-flash-lite-preview` for tool safety ratings
+and `gemini-3.1-flash-lite` for conversation titles. The default preview
+[mapping](#model-aliases) handles both spellings. Add the stable ID separately
+to choose a different target for titles.
 
 ### 0.9 endpoint migration
 
@@ -583,8 +593,8 @@ The portal can:
 - measure public `/health` round-trip time;
 - load the selected context's authenticated model catalog;
 - show model provider, context windows, and transport capability summary;
-- configure Claude Code, Codex, or Gemini CLI at user or project scope;
-- configure DSH at its supported user scope;
+- configure Claude Code or Codex at user or project scope;
+- configure DSH at its supported user scope and display copyable Antigravity CLI environment variables;
 - discover project roots from client trust stores and explicit additions;
 - preview changes without writing;
 - back up an existing configuration before Apply;
@@ -790,7 +800,7 @@ in the placeholders, then give the prompt to the agent from the machine where
 the client runs.
 
 ```text
-Configure Router-Maestro for <claude-code|codex|gemini|dsh> at <user|project>
+Configure Router-Maestro for <claude-code|codex|antigravity|dsh> at <user|project>
 scope using context <context-name>. Work in <project-path> when project scope is
 requested.
 

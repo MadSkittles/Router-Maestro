@@ -27,6 +27,11 @@ from router_maestro.cli.client import (
     request_search_providers,
 )
 from router_maestro.cli.client_configs import get_client
+from router_maestro.cli.client_configs.antigravity import (
+    ShellKind,
+    detect_shell_profile,
+    render_antigravity_env,
+)
 from router_maestro.cli.client_configs.base import (
     ContextWindowChoice,
     GenerateContext,
@@ -55,15 +60,16 @@ from router_maestro.config.contexts import ModelAliases
 from router_maestro.config.priorities import WEB_SEARCH_DISABLED, SearchProviderInfo
 from router_maestro.config.settings import write_json_owner_only
 
-PortalClient = Literal["claude-code", "codex", "gemini", "dsh"]
+PortalClient = Literal["claude-code", "codex", "antigravity", "dsh"]
 PortalLevel = Literal["user", "project"]
 
 _CLAUDE_ROLE_SLOTS = ("fable", "opus", "sonnet", "haiku", "subagent")
-_SOURCE_ORDER = {"Claude": 0, "Codex": 1, "Gemini": 2, "Added": 3}
+_SOURCE_ORDER = {"Claude": 0, "Codex": 1, "Antigravity": 2, "Gemini": 3, "Added": 4}
 _PROJECT_MARKERS = (
     ".git",
     ".claude",
     ".codex",
+    ".agents",
     ".gemini",
     "pyproject.toml",
     "package.json",
@@ -157,6 +163,7 @@ class PortalConfigRequest(BaseModel):
     dsh_search: DshSearchMode | None = None
     dsh_search_model: str | None = None
     dsh_fetch: DshFetchMode = DshFetchMode.KEEP
+    shell: ShellKind | None = None
 
 
 class PortalConfigResult(BaseModel):
@@ -169,6 +176,7 @@ class PortalConfigResult(BaseModel):
     model_catalog_updated: bool = False
     model_catalog_error: str | None = None
     search_provider: str | None = None
+    shell: str | None = None
 
 
 class PortalWebSearch(BaseModel):
@@ -619,6 +627,15 @@ class PortalService:
                 ):
                     roots[Path(raw_path).expanduser()].add("Codex")
 
+        antigravity = self._read_json(self.home / ".gemini" / "antigravity-cli" / "settings.json")
+        antigravity_workspaces = (
+            antigravity.get("trustedWorkspaces") if isinstance(antigravity, dict) else None
+        )
+        if isinstance(antigravity_workspaces, list):
+            for raw_path in antigravity_workspaces:
+                if isinstance(raw_path, str) and raw_path.strip():
+                    roots[Path(raw_path).expanduser()].add("Antigravity")
+
         gemini_override = self.environment.get("GEMINI_CLI_TRUSTED_FOLDERS_PATH")
         gemini_path = (
             Path(gemini_override).expanduser()
@@ -759,16 +776,24 @@ class PortalService:
             ):
                 raise PortalServiceError(400, "Choose a user-level DSH search mode.")
             return dsh_search_path(self.home, self.environment)
+        if request.client == "antigravity":
+            if request.level != "user":
+                raise PortalServiceError(
+                    400, "Antigravity CLI supports user-level configuration only"
+                )
+            return detect_shell_profile(
+                shell=request.shell,
+                environment=self.environment,
+                home=self.home,
+            ).path
         user_paths = {
             "claude-code": self.home / ".claude" / "settings.json",
             "codex": self.home / ".codex" / "config.toml",
-            "gemini": self.home / ".gemini" / ".env",
             "dsh": self.home / ".dsh" / "settings.yaml",
         }
         project_paths = {
             "claude-code": Path(".claude/settings.json"),
             "codex": Path(".codex/config.toml"),
-            "gemini": Path(".gemini/.env"),
         }
         if request.level == "user":
             return user_paths[request.client]
@@ -925,13 +950,6 @@ class PortalService:
             if isinstance(env, dict) and "ANTHROPIC_AUTH_TOKEN" in env:
                 env["ANTHROPIC_AUTH_TOKEN"] = "********"
             return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
-        if client == "gemini":
-            lines = []
-            for line in content.splitlines():
-                if line.startswith("GEMINI_API_KEY="):
-                    line = "GEMINI_API_KEY=********"
-                lines.append(line)
-            return "\n".join(lines) + ("\n" if content.endswith("\n") else "")
         if client == "dsh":
             return redact_dsh_settings(content)
         return content
@@ -950,7 +968,10 @@ class PortalService:
                 target_path=target_path,
                 preview_only=True,
             )
-            client.write(level=request.level, path=temp_target, models=models, ctx=generation)
+            try:
+                client.write(level=request.level, path=temp_target, models=models, ctx=generation)
+            except ValueError as error:
+                raise PortalServiceError(400, str(error)) from error
             content = temp_target.read_text(encoding="utf-8")
         return PortalConfigResult(
             target_path=str(target_path),
@@ -984,7 +1005,12 @@ class PortalService:
             preview_only=False,
         )
         backup = self._backup(target_path)
-        client.write(level=request.level, path=target_path, models=models, ctx=generation)
+        try:
+            client.write(level=request.level, path=target_path, models=models, ctx=generation)
+        except ValueError as error:
+            if backup is not None:
+                backup.unlink(missing_ok=True)
+            raise PortalServiceError(400, str(error)) from error
         content = target_path.read_text(encoding="utf-8")
         return PortalConfigResult(
             target_path=str(target_path),
@@ -1041,8 +1067,42 @@ class PortalService:
             search_provider=provider.display_name if provider else None,
         )
 
+    def _antigravity_env_preview(self, request: PortalConfigRequest) -> PortalConfigResult:
+        if request.level != "user":
+            raise PortalServiceError(400, "Antigravity CLI supports user-level configuration only")
+        if request.standalone_web_search is not None:
+            raise PortalServiceError(400, "Codex web search requires user-level configuration.")
+        if (
+            request.dsh_search is not None
+            or request.dsh_search_model is not None
+            or request.dsh_fetch != DshFetchMode.KEEP
+        ):
+            raise PortalServiceError(400, "Choose a user-level DSH search mode.")
+        context = self.get_context(request.context)
+        profile = detect_shell_profile(
+            shell=request.shell,
+            environment=self.environment,
+            home=self.home,
+        )
+        try:
+            content = render_antigravity_env(
+                profile.shell,
+                endpoint=context.endpoint,
+                api_key=context.api_key,
+                redact=True,
+            )
+        except ValueError as error:
+            raise PortalServiceError(400, str(error)) from error
+        return PortalConfigResult(
+            target_path=profile.display_path,
+            content=content,
+            shell=profile.shell.value,
+        )
+
     async def preview_config(self, request: PortalConfigRequest) -> PortalConfigResult:
         """Render the exact config change without touching the destination."""
+        if request.client == "antigravity":
+            return self._antigravity_env_preview(request)
         target = self._target_path(request)
         if request.dsh_search is not None:
             return await self._dsh_search_config(request, target, apply=False)
@@ -1051,6 +1111,12 @@ class PortalService:
 
     async def apply_config(self, request: PortalConfigRequest) -> PortalConfigResult:
         """Back up and write one selected client configuration."""
+        if request.client == "antigravity":
+            raise PortalServiceError(
+                400,
+                "Antigravity CLI is display-only in the web portal; copy the environment "
+                "variables or run 'router-maestro config antigravity'.",
+            )
         target = self._target_path(request)
         if request.dsh_search is not None:
             return await self._dsh_search_config(request, target, apply=True)
